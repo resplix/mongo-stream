@@ -20,6 +20,7 @@ echo "[1/7] Ensuring MongoDB containers are ready..."
 docker compose -f docker/docker-compose.yml up -d --wait
 
 echo "[2/7] Seeding benchmark collection with 5,000 documents..."
+docker exec mongo-target mongosh --quiet --eval "db.getSiblingDB('${DB}').${COLL}.drop();"
 docker exec mongo-source mongosh --quiet --eval "
   db = db.getSiblingDB('${DB}');
   db.${COLL}.drop();
