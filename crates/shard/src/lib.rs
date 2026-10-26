@@ -225,7 +225,8 @@ impl CheckpointManager {
     }
 
     /// Return all chunks that still require processing (Pending or InProgress).
-    /// For InProgress chunks, includes the last processed `_id` for intra-chunk resumption.
+    /// Completed chunks are skipped. In-progress chunks are re-run from their chunk boundary
+    /// to ensure complete cryptographic Merkle tree integrity over the entire partition.
     pub async fn get_resumption_worklist(&self) -> Vec<(ChunkRange, Option<Bson>)> {
         let guard = self.inner.read().await;
         let mut worklist = Vec::new();
@@ -235,14 +236,13 @@ impl CheckpointManager {
                 ChunkStatus::Pending => {
                     worklist.push((chunk_cp.chunk.clone(), None));
                 }
-                ChunkStatus::InProgress { last_processed_id } => {
-                    worklist.push((chunk_cp.chunk.clone(), last_processed_id.clone()));
+                ChunkStatus::InProgress { .. } => {
+                    worklist.push((chunk_cp.chunk.clone(), None));
                 }
                 ChunkStatus::Completed { .. } => {
-                    // Skip already migrated chunks
+                    // Skip already migrated and cryptographically verified chunks
                 }
                 ChunkStatus::Failed { .. } => {
-                    // Retry failed chunks from beginning or last known id
                     worklist.push((chunk_cp.chunk.clone(), None));
                 }
             }
