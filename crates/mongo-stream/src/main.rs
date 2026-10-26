@@ -66,7 +66,7 @@ enum Commands {
         collection: String,
 
         /// Number of concurrent parallel chunk workers
-        #[arg(short, long, default_value = "4")]
+        #[arg(long, default_value = "4")]
         concurrency: usize,
 
         /// Target chunk size in megabytes
@@ -371,12 +371,12 @@ async fn handle_verify(
     let source_client = create_client(source_uri).await?;
     let target_client = create_client(target_uri).await?;
 
-    let mut expected_merkle_root = None;
+    let mut checkpoint = None;
     if let Some(cp_path) = checkpoint_file {
         if cp_path.exists() {
             let data = std::fs::read(cp_path)?;
             let cp: shard::MigrationCheckpoint = serde_json::from_slice(&data)?;
-            expected_merkle_root = cp.global_merkle_root;
+            checkpoint = Some(cp);
         }
     }
 
@@ -387,7 +387,7 @@ async fn handle_verify(
         collection.to_string(),
     );
 
-    let report = verifier.verify(expected_merkle_root.as_deref()).await?;
+    let report = verifier.verify(checkpoint.as_ref()).await?;
 
     println!("\n=== Verification Report ===");
     println!("Database:           {}", report.db);
