@@ -97,12 +97,26 @@ impl SnapshotAnchor {
         Ok(Self::new(synthetic_ts))
     }
 
-    /// Build a MongoDB `ReadConcern` configured for `snapshot` level at this exact `atClusterTime`.
+    /// Build a MongoDB `ReadConcern` configured for `snapshot` level.
     pub fn to_read_concern(&self) -> ReadConcern {
-        ReadConcern {
-            level: ReadConcernLevel::Snapshot,
-            at_cluster_time: Some(self.timestamp),
-            ..Default::default()
+        ReadConcern::snapshot()
+    }
+
+    /// Build the wire-protocol BSON document specifying both snapshot level and `atClusterTime`.
+    pub fn to_read_concern_doc(&self) -> Document {
+        doc! {
+            "level": "snapshot",
+            "atClusterTime": self.timestamp,
+        }
+    }
+
+    /// Build a consistent snapshot `find` command document targeting this snapshot anchor.
+    pub fn build_find_command(&self, coll_name: &str, filter: Document, batch_size: i32) -> Document {
+        doc! {
+            "find": coll_name,
+            "filter": filter,
+            "batchSize": batch_size,
+            "readConcern": self.to_read_concern_doc(),
         }
     }
 
@@ -178,6 +192,9 @@ mod tests {
         let anchor = SnapshotAnchor::new(ts);
         let rc = anchor.to_read_concern();
         assert_eq!(rc.level, ReadConcernLevel::Snapshot);
-        assert_eq!(rc.at_cluster_time, Some(ts));
+
+        let doc = anchor.to_read_concern_doc();
+        assert_eq!(doc.get_str("level").unwrap(), "snapshot");
+        assert_eq!(doc.get_timestamp("atClusterTime").unwrap(), ts);
     }
 }
