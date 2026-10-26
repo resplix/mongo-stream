@@ -10,12 +10,13 @@ SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 PROJECT_ROOT="$(cd "${SCRIPT_DIR}/.." && pwd)"
 cd "${PROJECT_ROOT}"
 
+BIN="./target/release/mongo-stream"
 SOURCE_URI="mongodb://localhost:27017/?replicaSet=rs0&directConnection=true"
 TARGET_URI="mongodb://localhost:27018/?directConnection=true"
 DB="test"
 COLL="benchmark"
 
-echo "[1/7] Starting MongoDB containers (Replica Set + Target)..."
+echo "[1/7] Ensuring MongoDB containers are ready..."
 docker compose -f docker/docker-compose.yml up -d --wait
 
 echo "[2/7] Seeding benchmark collection with 5,000 documents..."
@@ -43,7 +44,7 @@ docker exec mongo-source mongosh --quiet --eval "
 "
 
 echo "[3/7] Inspecting WiredTiger internals & chunk partition plan..."
-cargo run --release --bin mongo-stream -- plan \
+$BIN plan \
   --source "${SOURCE_URI}" \
   --db "${DB}" \
   --collection "${COLL}" \
@@ -51,7 +52,7 @@ cargo run --release --bin mongo-stream -- plan \
 
 echo "[4/7] Testing Snapshot-Consistent Parallel Migration..."
 rm -rf .checkpoints
-cargo run --release --bin mongo-stream -- migrate \
+$BIN migrate \
   --source "${SOURCE_URI}" \
   --target "${TARGET_URI}" \
   --db "${DB}" \
@@ -61,34 +62,84 @@ cargo run --release --bin mongo-stream -- migrate \
   --batch-size 500
 
 echo "[5/7] Verifying data integrity and SHA-256 Merkle root..."
-cargo run --release --bin mongo-stream -- verify \
+$BIN verify \
   --source "${SOURCE_URI}" \
   --target "${TARGET_URI}" \
   --db "${DB}" \
   --collection "${COLL}" \
   --checkpoint-file ".checkpoints/${DB}_${COLL}_checkpoint.json"
 
-echo "[6/7] Simulating Worker Interruption & Crash Resumption..."
-# Drop target collection to test resuming from partial state
-docker exec mongo-target mongosh --quiet --eval "db.getSiblingDB('${DB}').${COLL}.drop();"
+echo "[6/7] Simulating Worker Interruption (SIGKILL mid-migration) & Crash Resumption..."
+RESUME_COLL="resumption_test"
+docker exec mongo-source mongosh --quiet --eval "
+  db = db.getSiblingDB('${DB}');
+  db.${RESUME_COLL}.drop();
+  let docs = [];
+  for (let i = 0; i < 8000; i++) {
+    docs.push({
+      _id: i,
+      seq: i,
+      payload: 'y'.repeat(256),
+      created_at: new Date()
+    });
+    if (docs.length >= 1000) {
+      db.${RESUME_COLL}.insertMany(docs);
+      docs = [];
+    }
+  }
+  if (docs.length > 0) db.${RESUME_COLL}.insertMany(docs);
+  print('Seeded ' + db.${RESUME_COLL}.countDocuments() + ' documents into ${DB}.${RESUME_COLL}');
+"
+docker exec mongo-target mongosh --quiet --eval "db.getSiblingDB('${DB}').${RESUME_COLL}.drop();"
 
-# Create a scenario where checkpoint has completed chunk 0 and in-progress chunk 1
-# Run migration and verify checkpoint resumption works
-cargo run --release --bin mongo-stream -- resume \
-  --checkpoint-file ".checkpoints/${DB}_${COLL}_checkpoint.json"
+# Start migration in background and kill mid-transfer to simulate unexpected node crash
+$BIN migrate \
+  --source "${SOURCE_URI}" \
+  --target "${TARGET_URI}" \
+  --db "${DB}" \
+  --collection "${RESUME_COLL}" \
+  --concurrency 1 \
+  --chunk-size-mb 1 \
+  --batch-size 200 &
+MIGRATE_PID=$!
+
+sleep 0.8
+echo "Simulating sudden process crash (kill -9 ${MIGRATE_PID})..."
+kill -9 ${MIGRATE_PID} 2>/dev/null || true
+wait ${MIGRATE_PID} 2>/dev/null || true
+
+echo "Inspecting persisted checkpoint after crash:"
+$BIN resume --checkpoint-file ".checkpoints/${DB}_${RESUME_COLL}_checkpoint.json"
+
+echo "Restarting migration (resuming from checkpoint)..."
+$BIN migrate \
+  --source "${SOURCE_URI}" \
+  --target "${TARGET_URI}" \
+  --db "${DB}" \
+  --collection "${RESUME_COLL}" \
+  --concurrency 4 \
+  --chunk-size-mb 1 \
+  --batch-size 500
+
+echo "Verifying resumed migration integrity..."
+$BIN verify \
+  --source "${SOURCE_URI}" \
+  --target "${TARGET_URI}" \
+  --db "${DB}" \
+  --collection "${RESUME_COLL}" \
+  --checkpoint-file ".checkpoints/${DB}_${RESUME_COLL}_checkpoint.json"
 
 echo "[7/7] Testing Live CDC Mutation Streaming..."
-# Test stream command with max-events 2
 (
   sleep 2
   docker exec mongo-source mongosh --quiet --eval "
     db = db.getSiblingDB('${DB}');
-    db.${COLL}.insertOne({ _id: 99999, seq: 99999, status: 'LIVE_CDC', payload: 'cdc_test', created_at: new Date() });
-    db.${COLL}.updateOne({ _id: 0 }, { '\$set': { status: 'CDC_UPDATED' } });
+    db.${COLL}.insertOne({ _id: 88888, seq: 88888, status: 'LIVE_CDC_2', payload: 'cdc_test_2', created_at: new Date() });
+    db.${COLL}.updateOne({ _id: 1 }, { '\$set': { status: 'CDC_UPDATED_2' } });
   "
 ) &
 
-cargo run --release --bin mongo-stream -- stream \
+$BIN stream \
   --source "${SOURCE_URI}" \
   --target "${TARGET_URI}" \
   --db "${DB}" \
