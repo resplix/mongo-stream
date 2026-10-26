@@ -7,18 +7,15 @@
 //! 3. Idempotent CDC event applier for live replication and Point-In-Time Recovery (PITR).
 
 use futures::stream::Stream;
-use futures::StreamExt;
 use mongodb::bson::{doc, Document, Timestamp};
-use mongodb::change_stream::event::ChangeStreamEvent;
-use mongodb::options::{
-    ChangeStreamOptions, CursorType, FindOptions, FullDocumentBeforeChange, FullDocumentType,
-};
+use mongodb::change_stream::event::{ChangeStreamEvent, ResumeToken};
+use mongodb::options::{ChangeStreamOptions, CursorType, FindOptions, FullDocumentType};
 use mongodb::Client;
 use serde::{Deserialize, Serialize};
 use std::pin::Pin;
 use std::task::{Context, Poll};
 use thiserror::Error;
-use tracing::{debug, error, info, warn};
+use tracing::{debug, info};
 
 #[derive(Error, Debug)]
 pub enum OplogError {
@@ -48,7 +45,7 @@ pub enum CdcOpType {
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 pub struct CdcEvent {
     /// Opaque resume token document used to restart change streams precisely.
-    pub resume_token: Option<Document>,
+    pub resume_token: Option<ResumeToken>,
     /// Cluster timestamp when this mutation occurred.
     pub cluster_time: Timestamp,
     /// Target database name.
@@ -85,7 +82,7 @@ impl CdcStreamer {
     pub async fn open_change_stream(
         &self,
         start_cluster_time: Option<Timestamp>,
-        resume_after: Option<Document>,
+        resume_after: Option<ResumeToken>,
     ) -> Result<CdcChangeStream, OplogError> {
         let mut opts = ChangeStreamOptions::default();
         opts.full_document = Some(FullDocumentType::UpdateLookup);
