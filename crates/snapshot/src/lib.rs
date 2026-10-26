@@ -5,7 +5,7 @@
 //! preventing phantoms, chunk boundary skew, or inconsistent multi-collection state.
 
 use mongodb::bson::{doc, Document, Timestamp};
-use mongodb::options::{ReadConcern, ReadConcernLevel};
+use mongodb::options::ReadConcern;
 use mongodb::Client;
 use serde::{Deserialize, Serialize};
 use std::fmt;
