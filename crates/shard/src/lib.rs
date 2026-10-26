@@ -96,6 +96,8 @@ pub struct CdcCheckpoint {
     pub updated_at: u64,
 }
 
+static FLUSH_COUNTER: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
 impl CdcCheckpoint {
     pub fn new(
         stream_id: String,
@@ -123,7 +125,8 @@ impl CdcCheckpoint {
             fs::create_dir_all(parent)?;
         }
 
-        let tmp_path = path.with_extension(format!("tmp.{}", std::process::id()));
+        let flush_id = FLUSH_COUNTER.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        let tmp_path = path.with_extension(format!("tmp.{}.{}", std::process::id(), flush_id));
         let mut file = File::create(&tmp_path)?;
         let json = serde_json::to_vec_pretty(self)?;
         file.write_all(&json)?;
@@ -201,7 +204,8 @@ impl CheckpointManager {
         };
 
         // Write initial checkpoint to disk atomically
-        let tmp_path = file_path.with_extension(format!("tmp.{}", std::process::id()));
+        let flush_id = FLUSH_COUNTER.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        let tmp_path = file_path.with_extension(format!("tmp.{}.{}", std::process::id(), flush_id));
         let mut file = File::create(&tmp_path)?;
         let json = serde_json::to_vec_pretty(&manifest)?;
         file.write_all(&json)?;
@@ -338,7 +342,11 @@ impl CheckpointManager {
         drop(guard);
 
         tokio::task::spawn_blocking(move || -> Result<(), CheckpointError> {
-            let tmp_path = file_path.with_extension(format!("tmp.{}", std::process::id()));
+            if let Some(parent) = file_path.parent() {
+                fs::create_dir_all(parent)?;
+            }
+            let flush_id = FLUSH_COUNTER.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            let tmp_path = file_path.with_extension(format!("tmp.{}.{}", std::process::id(), flush_id));
             let mut file = File::create(&tmp_path)?;
             file.write_all(&json)?;
             file.sync_all()?;
