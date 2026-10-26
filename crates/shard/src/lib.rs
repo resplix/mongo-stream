@@ -200,11 +200,18 @@ impl CheckpointManager {
             global_merkle_root: None,
         };
 
+        // Write initial checkpoint to disk atomically
+        let tmp_path = file_path.with_extension(format!("tmp.{}", std::process::id()));
+        let mut file = File::create(&tmp_path)?;
+        let json = serde_json::to_vec_pretty(&manifest)?;
+        file.write_all(&json)?;
+        file.sync_all()?;
+        fs::rename(&tmp_path, &file_path)?;
+
         let mgr = Self {
             file_path,
             inner: Arc::new(RwLock::new(manifest)),
         };
-        mgr.flush_sync()?;
         Ok(mgr)
     }
 
