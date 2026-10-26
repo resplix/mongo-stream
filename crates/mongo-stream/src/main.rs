@@ -1,3 +1,461 @@
-fn main() {
-    println!("mongo-stream CLI");
+//! mongo-stream CLI: High-Performance Verifiable CDC, WiredTiger Slicing & Checkpoint Resumption.
+
+use anyhow::{Context, Result};
+use clap::{Parser, Subcommand};
+use coordinator::{Coordinator, CoordinatorConfig};
+use migrate::MigrationVerifier;
+use mongodb::options::ClientOptions;
+use mongodb::Client;
+use shard::CheckpointManager;
+use snapshot::SnapshotAnchor;
+use std::path::{Path, PathBuf};
+use tracing::{error, info, Level};
+use tracing_subscriber::FmtSubscriber;
+
+#[derive(Parser, Debug)]
+#[command(name = "mongo-stream")]
+#[command(
+    about = "Verifiable Change Data Capture, WiredTiger Slicing & Checkpoint Resumption for TB/PB MongoDB clusters"
+)]
+struct Cli {
+    #[command(subcommand)]
+    command: Commands,
+
+    /// Verbose logging level (trace, debug, info, warn, error)
+    #[arg(short, long, default_value = "info")]
+    log_level: String,
+}
+
+#[derive(Subcommand, Debug)]
+enum Commands {
+    /// Inspect WiredTiger B-tree internals and chunk partition plan without migrating
+    Plan {
+        /// Source MongoDB connection URI
+        #[arg(short, long, default_value = "mongodb://localhost:27017/?replicaSet=rs0&directConnection=true")]
+        source: String,
+
+        /// Database name
+        #[arg(short, long, default_value = "test")]
+        db: String,
+
+        /// Collection name
+        #[arg(short, long, default_value = "benchmark")]
+        collection: String,
+
+        /// Target chunk size in megabytes (e.g. 32, 64, 128, 512)
+        #[arg(long, default_value = "32")]
+        chunk_size_mb: u64,
+    },
+
+    /// Run snapshot-consistent parallel migration with WiredTiger chunk slicing and checkpoint resumption
+    Migrate {
+        /// Source MongoDB connection URI
+        #[arg(short, long, default_value = "mongodb://localhost:27017/?replicaSet=rs0&directConnection=true")]
+        source: String,
+
+        /// Target MongoDB connection URI (optional; omit for read-only benchmark)
+        #[arg(short, long)]
+        target: Option<String>,
+
+        /// Database name
+        #[arg(short, long, default_value = "test")]
+        db: String,
+
+        /// Collection name
+        #[arg(short, long, default_value = "benchmark")]
+        collection: String,
+
+        /// Number of concurrent parallel chunk workers
+        #[arg(short, long, default_value = "4")]
+        concurrency: usize,
+
+        /// Target chunk size in megabytes
+        #[arg(long, default_value = "32")]
+        chunk_size_mb: u64,
+
+        /// Batch size per cursor read/write
+        #[arg(long, default_value = "1000")]
+        batch_size: u32,
+
+        /// Directory to store atomic JSON checkpoints
+        #[arg(long, default_value = ".checkpoints")]
+        checkpoint_dir: PathBuf,
+
+        /// Continue live CDC oplog streaming after snapshot migration completes
+        #[arg(long)]
+        stream_after: bool,
+    },
+
+    /// Live Change Data Capture (CDC) streaming using Change Streams / Oplog with resume tokens
+    Stream {
+        /// Source MongoDB connection URI
+        #[arg(short, long, default_value = "mongodb://localhost:27017/?replicaSet=rs0&directConnection=true")]
+        source: String,
+
+        /// Target MongoDB connection URI (optional; mutations will be applied to target if supplied)
+        #[arg(short, long)]
+        target: Option<String>,
+
+        /// Database name
+        #[arg(short, long, default_value = "test")]
+        db: String,
+
+        /// Collection name
+        #[arg(short, long, default_value = "benchmark")]
+        collection: String,
+
+        /// Maximum events to stream before stopping (optional)
+        #[arg(long)]
+        max_events: Option<u64>,
+    },
+
+    /// Cryptographically verify document counts and SHA-256 Merkle tree integrity
+    Verify {
+        /// Source MongoDB connection URI
+        #[arg(short, long, default_value = "mongodb://localhost:27017/?replicaSet=rs0&directConnection=true")]
+        source: String,
+
+        /// Target MongoDB connection URI
+        #[arg(short, long, default_value = "mongodb://localhost:27018/?directConnection=true")]
+        target: String,
+
+        /// Database name
+        #[arg(short, long, default_value = "test")]
+        db: String,
+
+        /// Collection name
+        #[arg(short, long, default_value = "benchmark")]
+        collection: String,
+
+        /// Optional checkpoint file containing expected source Merkle root
+        #[arg(long)]
+        checkpoint_file: Option<PathBuf>,
+    },
+
+    /// Inspect existing checkpoint and display resumption state
+    Resume {
+        /// Checkpoint file path
+        #[arg(short, long)]
+        checkpoint_file: PathBuf,
+    },
+}
+
+#[tokio::main]
+async fn main() -> Result<()> {
+    let cli = Cli::parse();
+
+    let level = match cli.log_level.to_lowercase().as_str() {
+        "trace" => Level::TRACE,
+        "debug" => Level::DEBUG,
+        "warn" => Level::WARN,
+        "error" => Level::ERROR,
+        _ => Level::INFO,
+    };
+
+    let subscriber = FmtSubscriber::builder()
+        .with_max_level(level)
+        .with_target(false)
+        .finish();
+    let _ = tracing::subscriber::set_global_default(subscriber);
+
+    match cli.command {
+        Commands::Plan {
+            source,
+            db,
+            collection,
+            chunk_size_mb,
+        } => {
+            handle_plan(&source, &db, &collection, chunk_size_mb).await?;
+        }
+        Commands::Migrate {
+            source,
+            target,
+            db,
+            collection,
+            concurrency,
+            chunk_size_mb,
+            batch_size,
+            checkpoint_dir,
+            stream_after,
+        } => {
+            handle_migrate(
+                &source,
+                target.as_deref(),
+                &db,
+                &collection,
+                concurrency,
+                chunk_size_mb,
+                batch_size,
+                &checkpoint_dir,
+                stream_after,
+            )
+            .await?;
+        }
+        Commands::Stream {
+            source,
+            target,
+            db,
+            collection,
+            max_events,
+        } => {
+            handle_stream(&source, target.as_deref(), &db, &collection, max_events).await?;
+        }
+        Commands::Verify {
+            source,
+            target,
+            db,
+            collection,
+            checkpoint_file,
+        } => {
+            handle_verify(&source, &target, &db, &collection, checkpoint_file.as_deref()).await?;
+        }
+        Commands::Resume { checkpoint_file } => {
+            handle_resume_info(&checkpoint_file).await?;
+        }
+    }
+
+    Ok(())
+}
+
+async fn handle_plan(
+    source_uri: &str,
+    db: &str,
+    collection: &str,
+    chunk_size_mb: u64,
+) -> Result<()> {
+    let client = create_client(source_uri).await?;
+    let plan = chunk::plan_chunks(&client, db, collection, chunk_size_mb).await?;
+
+    println!("\n=== WiredTiger Slicing & Partition Plan ===");
+    println!("Database:           {}", plan.db);
+    println!("Collection:         {}", plan.collection);
+    println!("Total Documents:    {}", plan.total_docs);
+    println!(
+        "Total Data Size:    {} MB",
+        plan.total_size_bytes / (1024 * 1024)
+    );
+    println!("Chunk Size Target:  {} MB", plan.chunk_size_bytes / (1024 * 1024));
+    println!("Generated Chunks:   {}", plan.chunks.len());
+
+    if let Some(wt) = &plan.wt_stats {
+        println!("\n--- WiredTiger Storage Engine Metrics ---");
+        println!("B-tree Depth:       {:?}", wt.btree_depth);
+        println!("Leaf Pages:         {:?}", wt.leaf_pages);
+        println!("Internal Pages:     {:?}", wt.internal_pages);
+        println!("Max Page Size:      {:?} bytes", wt.max_page_size_bytes);
+        println!("Bytes Allocated:    {:?} bytes", wt.file_bytes_allocated);
+    }
+
+    println!("\n--- Chunk Partitions ---");
+    for (i, c) in plan.chunks.iter().enumerate() {
+        let lower = c.lower_bound.as_ref().map(|b| b.to_string()).unwrap_or_else(|| "-inf".to_string());
+        let upper = c.upper_bound.as_ref().map(|b| b.to_string()).unwrap_or_else(|| "+inf".to_string());
+        println!("  [{:>4}] {} => [{} .. {})", i, c.id, lower, upper);
+    }
+    println!();
+
+    Ok(())
+}
+
+async fn handle_migrate(
+    source_uri: &str,
+    target_uri: Option<&str>,
+    db: &str,
+    collection: &str,
+    concurrency: usize,
+    chunk_size_mb: u64,
+    batch_size: u32,
+    checkpoint_dir: &Path,
+    stream_after: bool,
+) -> Result<()> {
+    let source_client = create_client(source_uri).await?;
+    let target_client = if let Some(t_uri) = target_uri {
+        Some(create_client(t_uri).await?)
+    } else {
+        None
+    };
+
+    info!("Acquiring global snapshot anchor atClusterTime from source cluster...");
+    let snapshot = SnapshotAnchor::acquire(&source_client)
+        .await
+        .context("Failed to acquire cluster snapshot anchor")?;
+
+    info!(
+        cluster_time = %format!("Timestamp({}, {})", snapshot.timestamp.time, snapshot.timestamp.increment),
+        "Consistent snapshot anchor established"
+    );
+
+    let plan = chunk::plan_chunks(&source_client, db, collection, chunk_size_mb).await?;
+    let checkpoint_mgr = CheckpointManager::load_or_create(checkpoint_dir, &plan, snapshot.clone())?;
+
+    let coordinator = Coordinator::new(
+        source_client.clone(),
+        target_client.clone(),
+        checkpoint_mgr.clone(),
+        CoordinatorConfig {
+            concurrency,
+            batch_size,
+            db: db.to_string(),
+            collection: collection.to_string(),
+        },
+    );
+
+    let global_merkle_root = coordinator.run_migration(snapshot.clone()).await?;
+
+    info!(
+        global_merkle_root = %global_merkle_root,
+        "Snapshot migration phase finished successfully"
+    );
+
+    if stream_after {
+        info!("Beginning seamless CDC oplog catch-up from snapshot cluster time...");
+        coordinator
+            .run_cdc_stream(Some(snapshot.timestamp), None)
+            .await?;
+    }
+
+    Ok(())
+}
+
+async fn handle_stream(
+    source_uri: &str,
+    target_uri: Option<&str>,
+    db: &str,
+    collection: &str,
+    max_events: Option<u64>,
+) -> Result<()> {
+    let source_client = create_client(source_uri).await?;
+    let target_client = if let Some(t_uri) = target_uri {
+        Some(create_client(t_uri).await?)
+    } else {
+        None
+    };
+
+    let snapshot = SnapshotAnchor::acquire(&source_client).await?;
+    let dummy_plan = chunk::ChunkPlan {
+        db: db.to_string(),
+        collection: collection.to_string(),
+        chunks: vec![],
+        total_docs: 0,
+        total_size_bytes: 0,
+        chunk_size_bytes: 0,
+        wt_stats: None,
+    };
+
+    let checkpoint_dir = Path::new(".checkpoints");
+    let checkpoint_mgr = CheckpointManager::load_or_create(checkpoint_dir, &dummy_plan, snapshot)?;
+
+    let coordinator = Coordinator::new(
+        source_client,
+        target_client,
+        checkpoint_mgr,
+        CoordinatorConfig {
+            concurrency: 1,
+            batch_size: 1000,
+            db: db.to_string(),
+            collection: collection.to_string(),
+        },
+    );
+
+    coordinator.run_cdc_stream(None, max_events).await?;
+    Ok(())
+}
+
+async fn handle_verify(
+    source_uri: &str,
+    target_uri: &str,
+    db: &str,
+    collection: &str,
+    checkpoint_file: Option<&Path>,
+) -> Result<()> {
+    let source_client = create_client(source_uri).await?;
+    let target_client = create_client(target_uri).await?;
+
+    let mut expected_merkle_root = None;
+    if let Some(cp_path) = checkpoint_file {
+        if cp_path.exists() {
+            let data = std::fs::read(cp_path)?;
+            let cp: shard::MigrationCheckpoint = serde_json::from_slice(&data)?;
+            expected_merkle_root = cp.global_merkle_root;
+        }
+    }
+
+    let verifier = MigrationVerifier::new(
+        source_client,
+        target_client,
+        db.to_string(),
+        collection.to_string(),
+    );
+
+    let report = verifier.verify(expected_merkle_root.as_deref()).await?;
+
+    println!("\n=== Verification Report ===");
+    println!("Database:           {}", report.db);
+    println!("Collection:         {}", report.collection);
+    println!("Source Document Count: {}", report.source_doc_count);
+    println!("Target Document Count: {}", report.target_doc_count);
+    println!(
+        "Source Merkle Root:    {}",
+        report.source_merkle_root.as_deref().unwrap_or("N/A")
+    );
+    println!("Target Merkle Root:    {}", report.target_merkle_root);
+    println!(
+        "Verified:              {}",
+        if report.is_verified { "PASSED" } else { "FAILED" }
+    );
+
+    if let Some(err) = report.error_details {
+        error!("Integrity error: {}", err);
+        std::process::exit(1);
+    }
+
+    println!();
+    Ok(())
+}
+
+async fn handle_resume_info(checkpoint_file: &Path) -> Result<()> {
+    if !checkpoint_file.exists() {
+        anyhow::bail!("Checkpoint file not found: {}", checkpoint_file.display());
+    }
+
+    let data = std::fs::read(checkpoint_file)?;
+    let cp: shard::MigrationCheckpoint = serde_json::from_slice(&data)?;
+
+    println!("\n=== Checkpoint Resume Status ===");
+    println!("Migration ID:        {}", cp.id);
+    println!("Target:              {}.{}", cp.db, cp.collection);
+    println!("Snapshot Time:       Timestamp({}, {})", cp.snapshot.timestamp.time, cp.snapshot.timestamp.increment);
+    println!("Status:              {:?}", cp.status);
+    println!("Total Docs Moved:    {}", cp.total_docs_processed);
+    println!("Total Bytes Moved:   {}", cp.total_bytes_processed);
+    println!("Global Merkle Root:  {}", cp.global_merkle_root.as_deref().unwrap_or("In Progress"));
+
+    let mut completed = 0;
+    let mut in_progress = 0;
+    let mut pending = 0;
+
+    for chunk in cp.chunks.values() {
+        match chunk.status {
+            shard::ChunkStatus::Completed { .. } => completed += 1,
+            shard::ChunkStatus::InProgress { .. } => in_progress += 1,
+            shard::ChunkStatus::Pending => pending += 1,
+            shard::ChunkStatus::Failed { .. } => pending += 1,
+        }
+    }
+
+    println!("\nChunk Distribution:");
+    println!("  Completed:   {}", completed);
+    println!("  In Progress: {}", in_progress);
+    println!("  Pending:     {}", pending);
+    println!("  Total:       {}", cp.chunks.len());
+    println!();
+
+    Ok(())
+}
+
+async fn create_client(uri: &str) -> Result<Client> {
+    let opts = ClientOptions::parse(uri)
+        .await
+        .with_context(|| format!("Failed to parse MongoDB URI: {uri}"))?;
+    Client::with_options(opts).context("Failed to construct MongoDB client")
 }
