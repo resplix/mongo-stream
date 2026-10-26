@@ -175,16 +175,14 @@ impl Stream for CdcChangeStream {
                     other => CdcOpType::Other(format!("{:?}", other)),
                 };
 
-                let ns = event.ns.unwrap_or_else(|| mongodb::Namespace {
-                    db: "unknown".into(),
-                    coll: "unknown".into(),
-                });
+                let (db_name, coll_name) = match event.ns {
+                    Some(ns) => (ns.db, ns.coll.unwrap_or_default()),
+                    None => ("unknown".into(), "".into()),
+                };
 
                 let update_desc = event.update_description.map(|ud| {
                     let mut d = Document::new();
-                    if let Some(uf) = ud.updated_fields {
-                        d.insert("updatedFields", uf);
-                    }
+                    d.insert("updatedFields", ud.updated_fields);
                     if !ud.removed_fields.is_empty() {
                         d.insert("removedFields", ud.removed_fields);
                     }
@@ -194,8 +192,8 @@ impl Stream for CdcChangeStream {
                 let cdc_event = CdcEvent {
                     resume_token: Some(resume_token),
                     cluster_time,
-                    db: ns.db,
-                    collection: ns.coll,
+                    db: db_name,
+                    collection: coll_name,
                     op_type,
                     document_key: event.document_key,
                     full_document: event.full_document,
