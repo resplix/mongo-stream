@@ -1,0 +1,27 @@
+[package]
+name = "mongo-stream"
+version = "0.1.0"
+edition.workspace = true
+license.workspace = true
+
+[[bin]]
+name = "mongo-stream"
+path = "src/main.rs"
+
+[dependencies]
+chunk = { path = "../chunk" }
+snapshot = { path = "../snapshot" }
+shard = { path = "../shard" }
+oplog = { path = "../oplog" }
+migrate = { path = "../migrate" }
+coordinator = { path = "../coordinator" }
+mongodb.workspace = true
+tokio.workspace = true
+futures.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+clap.workspace = true
+anyhow.workspace = true
+thiserror.workspace = true
+tracing.workspace = true
+tracing-subscriber.workspace = true
