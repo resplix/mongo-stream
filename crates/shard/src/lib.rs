@@ -32,7 +32,7 @@ pub enum CheckpointError {
 }
 
 /// Status of an individual chunk during migration.
-#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 #[serde(tag = "type", content = "details")]
 pub enum ChunkStatus {
     Pending,
@@ -368,11 +368,11 @@ fn now_secs() -> u64 {
 mod tests {
     use super::*;
     use chunk::ChunkRange;
-    use tempfile::tempdir;
 
     #[tokio::test]
     async fn test_atomic_checkpoint_persistence_and_resumption() {
-        let tmp_dir = tempdir().unwrap();
+        let tmp_dir = std::env::temp_dir().join(format!("mongo_stream_test_{}", now_secs()));
+        let _ = fs::create_dir_all(&tmp_dir);
         let plan = ChunkPlan {
             db: "test_db".to_string(),
             collection: "benchmark".to_string(),
@@ -392,7 +392,7 @@ mod tests {
         });
 
         // 1. Create initial checkpoint
-        let mgr = CheckpointManager::load_or_create(tmp_dir.path(), &plan, snapshot.clone()).unwrap();
+        let mgr = CheckpointManager::load_or_create(&tmp_dir, &plan, snapshot.clone()).unwrap();
         let work = mgr.get_resumption_worklist().await;
         assert_eq!(work.len(), 2);
 
@@ -408,7 +408,7 @@ mod tests {
 
         // 4. Reload from disk to simulate crash recovery
         let mgr_resumed =
-            CheckpointManager::load_or_create(tmp_dir.path(), &plan, snapshot).unwrap();
+            CheckpointManager::load_or_create(&tmp_dir, &plan, snapshot).unwrap();
         let resumed_work = mgr_resumed.get_resumption_worklist().await;
 
         // Chunk 0 must NOT be in the worklist because it was completed!
@@ -416,5 +416,7 @@ mod tests {
         let (resumed_chunk, last_id) = &resumed_work[0];
         assert_eq!(resumed_chunk.id, "chunk-00001");
         assert_eq!(last_id, &Some(Bson::Int64(150)));
+
+        let _ = fs::remove_dir_all(&tmp_dir);
     }
 }
