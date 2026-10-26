@@ -156,6 +156,7 @@ impl fmt::Display for SnapshotAnchor {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use mongodb::options::ReadConcernLevel;
 
     #[test]
     fn test_snapshot_anchor_ordering() {
