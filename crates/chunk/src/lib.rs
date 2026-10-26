@@ -33,7 +33,7 @@ pub struct WiredTigerStats {
 }
 
 /// A deterministic chunk boundary over `_id` values.
-#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 pub struct ChunkRange {
     pub id: String,
     pub index: usize,
