@@ -3,10 +3,9 @@
 //! Manages parallel chunk migration, monitors throughput, handles worker failures,
 //! and coordinates snapshot completion with downstream CDC oplog catch-up.
 
-use chunk::ChunkPlan;
-use migrate::{ChunkMigrateStats, ChunkMigrator, MerkleTree, MigrateError};
+use migrate::{ChunkMigrator, MerkleTree, MigrateError};
 use mongodb::Client;
-use oplog::{CdcApplier, CdcEvent, CdcStreamer};
+use oplog::{CdcApplier, CdcStreamer};
 use shard::CheckpointManager;
 use snapshot::SnapshotAnchor;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -14,7 +13,7 @@ use std::sync::Arc;
 use std::time::Instant;
 use thiserror::Error;
 use tokio::sync::Semaphore;
-use tracing::{error, info, warn};
+use tracing::{error, info};
 
 #[derive(Error, Debug)]
 pub enum CoordinatorError {
