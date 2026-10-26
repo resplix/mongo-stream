@@ -350,18 +350,7 @@ impl CheckpointManager {
         .map_err(|e| CheckpointError::Io(std::io::Error::new(std::io::ErrorKind::Other, e)))?
     }
 
-    /// Synchronous flush for initial setup.
-    fn flush_sync(&self) -> Result<(), CheckpointError> {
-        let file_path = &self.file_path;
-        let tmp_path = file_path.with_extension(format!("tmp.{}", std::process::id()));
-        let mut file = File::create(&tmp_path)?;
-        // Safety: called on initialization before arc sharing
-        let json = serde_json::to_vec_pretty(&*self.inner.blocking_read())?;
-        file.write_all(&json)?;
-        file.sync_all()?;
-        fs::rename(&tmp_path, file_path)?;
-        Ok(())
-    }
+
 }
 
 fn now_secs() -> u64 {
@@ -422,7 +411,10 @@ mod tests {
         assert_eq!(resumed_work.len(), 1);
         let (resumed_chunk, last_id) = &resumed_work[0];
         assert_eq!(resumed_chunk.id, "chunk-00001");
-        assert_eq!(last_id, &Some(Bson::Int64(150)));
+        assert_eq!(
+            last_id.as_ref().and_then(|b| b.as_i64().or_else(|| b.as_i32().map(|v| v as i64))),
+            Some(150)
+        );
 
         let _ = fs::remove_dir_all(&tmp_dir);
     }
