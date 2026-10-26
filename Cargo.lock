@@ -206,6 +206,7 @@ name = "chunk"
 version = "0.1.0"
 dependencies = [
  "anyhow",
+ "futures",
  "mongodb",
  "serde",
  "serde_json",
