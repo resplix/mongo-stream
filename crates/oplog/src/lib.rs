@@ -387,7 +387,7 @@ mod tests {
     #[test]
     fn test_cdc_event_serialization() {
         let event = CdcEvent {
-            resume_token: Some(doc! { "_data": "token123" }),
+            resume_token: None,
             cluster_time: Timestamp {
                 time: 1729900000,
                 increment: 1,
