@@ -339,7 +339,7 @@ impl MigrationVerifier {
     /// Verify target collection document counts and Merkle root against source checkpoint.
     pub async fn verify(
         &self,
-        checkpoint_merkle_root: Option<&str>,
+        checkpoint: Option<&shard::MigrationCheckpoint>,
     ) -> Result<VerificationReport, MigrateError> {
         let source_coll = self
             .source_client
@@ -359,36 +359,76 @@ impl MigrationVerifier {
             "Comparing document counts"
         );
 
-        // Compute Merkle root over target collection sorted by _id
-        let opts = FindOptions::builder().sort(doc! { "_id": 1 }).build();
-        let mut target_cursor = target_coll.find(doc! {}).with_options(opts).await?;
-        let mut target_tree = MerkleTree::new();
-
-        while let Some(doc_result) = target_cursor.next().await {
-            let doc = doc_result?;
-            target_tree.add_document(&doc);
-        }
-
-        let target_merkle_root = target_tree.root_hex();
-
         let mut is_verified = source_count == target_count;
         let mut error_details = None;
 
-        if let Some(src_root) = checkpoint_merkle_root {
-            if src_root != target_merkle_root {
-                is_verified = false;
-                error_details = Some(format!(
-                    "Merkle root mismatch! Source: {}, Target: {}",
-                    src_root, target_merkle_root
-                ));
+        let (target_merkle_root, source_merkle_root) = if let Some(cp) = checkpoint {
+            // Chunk-by-chunk cryptographic verification against checkpoint
+            let mut chunks: Vec<_> = cp.chunks.values().collect();
+            chunks.sort_by_key(|c| c.chunk.index);
+
+            let mut target_chunk_roots = Vec::new();
+            let mut chunk_errors = Vec::new();
+
+            for c in chunks {
+                let opts = FindOptions::builder().sort(doc! { "_id": 1 }).build();
+                let mut cursor = target_coll.find(c.chunk.to_filter()).with_options(opts).await?;
+                let mut chunk_tree = MerkleTree::new();
+                while let Some(doc_result) = cursor.next().await {
+                    let doc = doc_result?;
+                    chunk_tree.add_document(&doc);
+                }
+                let chunk_root = chunk_tree.root_hex();
+                target_chunk_roots.push(chunk_root.clone());
+
+                if let shard::ChunkStatus::Completed { merkle_root } = &c.status {
+                    if *merkle_root != chunk_root {
+                        chunk_errors.push(format!(
+                            "Chunk {} Merkle root mismatch! Source: {}, Target: {}",
+                            c.chunk.id, merkle_root, chunk_root
+                        ));
+                    }
+                }
             }
-        }
+
+            let computed_target_global = MerkleTree::compute_global_root(&target_chunk_roots);
+            if !chunk_errors.is_empty() {
+                is_verified = false;
+                error_details = Some(chunk_errors.join("; "));
+            } else if let Some(ref src_global) = cp.global_merkle_root {
+                if *src_global != computed_target_global {
+                    is_verified = false;
+                    error_details = Some(format!(
+                        "Global Merkle root mismatch! Source: {}, Target: {}",
+                        src_global, computed_target_global
+                    ));
+                }
+            }
+
+            (computed_target_global, cp.global_merkle_root.clone())
+        } else {
+            // Flat single-collection scan
+            let opts = FindOptions::builder().sort(doc! { "_id": 1 }).build();
+            let mut target_cursor = target_coll.find(doc! {}).with_options(opts).await?;
+            let mut target_tree = MerkleTree::new();
+
+            while let Some(doc_result) = target_cursor.next().await {
+                let doc = doc_result?;
+                target_tree.add_document(&doc);
+            }
+            (target_tree.root_hex(), None)
+        };
 
         if source_count != target_count {
-            error_details = Some(format!(
+            is_verified = false;
+            let count_err = format!(
                 "Document count mismatch! Source: {}, Target: {}",
                 source_count, target_count
-            ));
+            );
+            error_details = match error_details {
+                Some(existing) => Some(format!("{existing}; {count_err}")),
+                None => Some(count_err),
+            };
         }
 
         Ok(VerificationReport {
@@ -396,7 +436,7 @@ impl MigrationVerifier {
             collection: self.coll_name.clone(),
             source_doc_count: source_count,
             target_doc_count: target_count,
-            source_merkle_root: checkpoint_merkle_root.map(|s| s.to_string()),
+            source_merkle_root,
             target_merkle_root,
             is_verified,
             error_details,
