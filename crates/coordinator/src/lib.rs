@@ -116,12 +116,9 @@ impl Coordinator {
             join_handles.push(handle);
         }
 
-        let mut chunk_roots = Vec::new();
         for handle in join_handles {
             match handle.await {
-                Ok(Ok(stats)) => {
-                    chunk_roots.push(stats.merkle_root);
-                }
+                Ok(Ok(_stats)) => {}
                 Ok(Err(e)) => {
                     error!(error = %e, "Chunk migration failed");
                     return Err(CoordinatorError::Migrate(e));
@@ -134,17 +131,28 @@ impl Coordinator {
         }
 
         let elapsed = start_time.elapsed().as_secs_f64().max(0.001);
-        let total_docs = total_docs_counter.load(Ordering::Relaxed);
-        let throughput = total_docs as f64 / elapsed;
+        let docs_this_run = total_docs_counter.load(Ordering::Relaxed);
+        let throughput = docs_this_run as f64 / elapsed;
 
-        // Compute global collection Merkle root
-        let global_root = MerkleTree::compute_global_root(&chunk_roots);
+        // Compute global collection Merkle root across ALL chunks in the checkpoint in index order
+        let snap = self.checkpoint_mgr.read_snapshot().await;
+        let mut all_chunks: Vec<_> = snap.chunks.values().collect();
+        all_chunks.sort_by_key(|c| c.chunk.index);
+
+        let mut all_chunk_roots = Vec::new();
+        for c in &all_chunks {
+            if let shard::ChunkStatus::Completed { merkle_root } = &c.status {
+                all_chunk_roots.push(merkle_root.clone());
+            }
+        }
+
+        let global_root = MerkleTree::compute_global_root(&all_chunk_roots);
         self.checkpoint_mgr
             .set_global_merkle_root(global_root.clone())
             .await?;
 
         info!(
-            total_docs = total_docs,
+            total_docs = snap.total_docs_processed,
             elapsed_secs = elapsed,
             docs_per_sec = format!("{:.1}", throughput),
             global_merkle_root = %global_root,
