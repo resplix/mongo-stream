@@ -167,7 +167,25 @@ impl CheckpointManager {
         if file_path.exists() {
             info!(path = %file_path.display(), "Existing checkpoint detected, loading for resumption");
             let data = fs::read(&file_path)?;
-            let cp: MigrationCheckpoint = serde_json::from_slice(&data)?;
+            let mut cp: MigrationCheckpoint = serde_json::from_slice(&data)?;
+
+            // Clean up uncompleted chunks so resumption starts fresh for them
+            // without corrupting document counts or Merkle tree boundaries.
+            let mut total_docs = 0;
+            let mut total_bytes = 0;
+            for chunk_cp in cp.chunks.values_mut() {
+                if !matches!(chunk_cp.status, ChunkStatus::Completed { .. }) {
+                    chunk_cp.status = ChunkStatus::Pending;
+                    chunk_cp.docs_processed = 0;
+                    chunk_cp.bytes_processed = 0;
+                } else {
+                    total_docs += chunk_cp.docs_processed;
+                    total_bytes += chunk_cp.bytes_processed;
+                }
+            }
+            cp.total_docs_processed = total_docs;
+            cp.total_bytes_processed = total_bytes;
+
             return Ok(Self {
                 file_path,
                 inner: Arc::new(RwLock::new(cp)),
@@ -419,10 +437,7 @@ mod tests {
         assert_eq!(resumed_work.len(), 1);
         let (resumed_chunk, last_id) = &resumed_work[0];
         assert_eq!(resumed_chunk.id, "chunk-00001");
-        assert_eq!(
-            last_id.as_ref().and_then(|b| b.as_i64().or_else(|| b.as_i32().map(|v| v as i64))),
-            Some(150)
-        );
+        assert_eq!(last_id, &None);
 
         let _ = fs::remove_dir_all(&tmp_dir);
     }
