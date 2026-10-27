@@ -16,7 +16,8 @@ TARGET_URI="mongodb://localhost:27018/?directConnection=true"
 DB="test"
 COLL="benchmark"
 
-echo "[1/7] Ensuring MongoDB containers are ready..."
+echo "[1/7] Ensuring MongoDB containers and release binary are ready..."
+cargo build --release
 docker compose -f docker/docker-compose.yml up -d --wait
 
 echo "[2/7] Seeding benchmark collection with 5,000 documents..."
