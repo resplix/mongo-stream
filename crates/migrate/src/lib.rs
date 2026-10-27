@@ -226,12 +226,13 @@ impl ChunkMigrator {
                 }
 
                 // Checkpoint intra-chunk progress
+                let batch_bytes: u64 = batch_buffer.iter().map(|d| d.to_string().len() as u64).sum();
                 self.checkpoint_mgr
                     .update_chunk_progress(
                         &chunk.id,
                         current_last_id.clone(),
                         batch_buffer.len() as u64,
-                        chunk_bytes,
+                        batch_bytes,
                     )
                     .await?;
 
@@ -251,12 +252,13 @@ impl ChunkMigrator {
                 }
             }
 
+            let batch_bytes: u64 = batch_buffer.iter().map(|d| d.to_string().len() as u64).sum();
             self.checkpoint_mgr
                 .update_chunk_progress(
                     &chunk.id,
                     current_last_id,
                     batch_buffer.len() as u64,
-                    chunk_bytes,
+                    batch_bytes,
                 )
                 .await?;
 
