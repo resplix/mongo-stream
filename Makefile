@@ -51,5 +51,5 @@ plan:
 		--collection benchmark \
 		--chunk-size-mb 32
 
-e2e:
+e2e: build
 	bash test/test-migration.sh
