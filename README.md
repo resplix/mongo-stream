@@ -333,4 +333,4 @@ To migrate across heterogeneous engines (e.g. MongoDB to PostgreSQL / ClickHouse
 
 ## License
 
-MIT
+Apache 2.0
