@@ -1,6 +1,14 @@
 # mongo-stream
 
+[![Resplix Engine](https://img.shields.io/badge/Resplix-Ecosystem-0A84FF?style=flat-square&logo=data:image/svg+xml;base64,PHN2ZyB4bWxucz0iaHR0cDovL3d3dy53My5vcmcvMjAwMC9zdmciIHZpZXdCb3g9IjAgMCAyNCAyNCIgZmlsbD0id2hpdGUiPjxwYXRoIGQ9Ik0xMiAyTDIgN3YxMGwxMCA1IDEwLTVWN0wxMiAybTggMTQuNWwtOCA0LTgtNHYtOC41bDgtNCA4IDR2OC41eiIvPjwvc3ZnPg==)](https://resplix.com)
+[![PostgreSQL Sibling: pg-stream](https://img.shields.io/badge/PostgreSQL-pg--stream-336791?style=flat-square&logo=postgresql&logoColor=white)](https://github.com/resplix/pg-stream)
+[![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg?style=flat-square)](LICENSE)
+[![Built with Rust](https://img.shields.io/badge/Built%20with-Rust-orange?style=flat-square&logo=rust&logoColor=white)](https://www.rust-lang.org)
+
 **Verifiable Change Data Capture & Parallel Data Movement for MongoDB** — WiredTiger B-Tree chunk slicing, snapshot-consistent parallel exports via `atClusterTime`, crash-consistent atomic checkpoints, and cryptographic SHA-256 Merkle tree proofs. Written in Rust.
+
+> **Part of the [Resplix](https://resplix.com) verifiable data ecosystem.**  
+> Moving data across MongoDB? Use `mongo-stream`. Moving data across PostgreSQL? Check out [`pg-stream`](https://github.com/resplix/pg-stream) for physical `ctid` heap page slicing.
 
 ---
 
