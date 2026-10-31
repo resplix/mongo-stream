@@ -2,7 +2,7 @@
 //!
 //! Provides verifiable, chunk-sliced data movement from MongoDB snapshot cursors
 //! to a target database or backup store. Documents within each chunk are hashed
-//! into a SHA-256 Merkle tree, yielding cryptographic batch proofs. Intra-chunk
+//! into a BLAKE3 Merkle tree, yielding cryptographic batch proofs. Intra-chunk
 //! checkpoints persist the last processed `_id` and document count, enabling
 //! fine-grained crash resumption without re-reading terabytes of data.
 
@@ -12,7 +12,6 @@ use mongodb::bson::{doc, Bson, Document};
 use mongodb::options::{FindOptions, InsertManyOptions};
 use mongodb::Client;
 use serde::{Deserialize, Serialize};
-use sha2::{Digest, Sha256};
 use shard::CheckpointManager;
 use snapshot::SnapshotAnchor;
 use thiserror::Error;
@@ -28,7 +27,7 @@ pub enum MigrateError {
     VerificationFailed(String),
 }
 
-/// Cryptographic SHA-256 Merkle tree builder for tamper-evident data transfer.
+/// Cryptographic BLAKE3 Merkle tree builder for tamper-evident data transfer.
 #[derive(Debug, Clone, Default)]
 pub struct MerkleTree {
     leaf_hashes: Vec<[u8; 32]>,
@@ -46,9 +45,9 @@ impl MerkleTree {
         self.leaf_hashes.push(hash);
     }
 
-    /// Hash a MongoDB BSON Document deterministically and add as a leaf.
+    /// Hash a MongoDB BSON Document deterministically with BLAKE3 and add as a leaf.
     pub fn add_document(&mut self, doc: &Document) {
-        let mut hasher = Sha256::new();
+        let mut hasher = blake3::Hasher::new();
         // Serialize document into canonical BSON bytes
         let mut buf = Vec::new();
         if doc.to_writer(&mut buf).is_ok() {
@@ -57,20 +56,16 @@ impl MerkleTree {
             // Fallback: hash the string representation
             hasher.update(doc.to_string().as_bytes());
         }
-        let result = hasher.finalize();
-        let mut hash = [0u8; 32];
-        hash.copy_from_slice(&result);
+        let hash = *hasher.finalize().as_bytes();
         self.leaf_hashes.push(hash);
     }
 
-    /// Compute the 32-byte Merkle root of all accumulated leaves.
+    /// Compute the 32-byte Merkle root of all accumulated leaves using BLAKE3.
     pub fn root(&self) -> [u8; 32] {
         if self.leaf_hashes.is_empty() {
-            let mut hasher = Sha256::new();
+            let mut hasher = blake3::Hasher::new();
             hasher.update(b"EMPTY_MERKLE_TREE");
-            let mut res = [0u8; 32];
-            res.copy_from_slice(&hasher.finalize());
-            return res;
+            return *hasher.finalize().as_bytes();
         }
 
         let mut current_layer = self.leaf_hashes.clone();
@@ -83,15 +78,14 @@ impl MerkleTree {
                 let right = if i + 1 < current_layer.len() {
                     &current_layer[i + 1]
                 } else {
-                    // Duplicate last odd node according to Bitcoin/standard Merkle rules
+                    // Duplicate last odd node according to standard Merkle tree rules
                     left
                 };
 
-                let mut hasher = Sha256::new();
+                let mut hasher = blake3::Hasher::new();
                 hasher.update(left);
                 hasher.update(right);
-                let mut parent_hash = [0u8; 32];
-                parent_hash.copy_from_slice(&hasher.finalize());
+                let parent_hash = *hasher.finalize().as_bytes();
                 next_layer.push(parent_hash);
 
                 i += 2;
