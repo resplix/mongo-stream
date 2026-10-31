@@ -2,7 +2,8 @@
 
 [![Resplix Engine](https://img.shields.io/badge/Resplix-Ecosystem-0A84FF?style=flat-square&logo=data:image/svg+xml;base64,PHN2ZyB4bWxucz0iaHR0cDovL3d3dy53My5vcmcvMjAwMC9zdmciIHZpZXdCb3g9IjAgMCAyNCAyNCIgZmlsbD0id2hpdGUiPjxwYXRoIGQ9Ik0xMiAyTDIgN3YxMGwxMCA1IDEwLTVWN0wxMiAybTggMTQuNWwtOCA0LTgtNHYtOC41bDgtNCA4IDR2OC41eiIvPjwvc3ZnPg==)](https://resplix.com)
 [![PostgreSQL Sibling: pg-stream](https://img.shields.io/badge/PostgreSQL-pg--stream-336791?style=flat-square&logo=postgresql&logoColor=white)](https://github.com/resplix/pg-stream)
-[![License: Apache-2.0](https://img.shields.io/badge/License-Apache-2.0-blue.svg?style=flat-square)](LICENSE)
+[[![License](https://img.shields.io/badge/License-Apache_2.0-blue.svg)](https://opensource.org/licenses/Apache-2.0)
+](LICENSE)
 [![Built with Rust](https://img.shields.io/badge/Built%20with-Rust-orange?style=flat-square&logo=rust&logoColor=white)](https://www.rust-lang.org)
 
 **Verifiable Change Data Capture & Parallel Data Movement for MongoDB** — WiredTiger B-Tree chunk slicing, snapshot-consistent parallel exports via `atClusterTime`, crash-consistent atomic checkpoints, and cryptographic BLAKE3 Merkle tree proofs. Written in Rust.
