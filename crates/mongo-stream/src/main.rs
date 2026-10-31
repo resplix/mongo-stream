@@ -109,7 +109,7 @@ enum Commands {
         max_events: Option<u64>,
     },
 
-    /// Cryptographically verify document counts and SHA-256 Merkle tree integrity
+    /// Cryptographically verify document counts and BLAKE3 Merkle tree integrity
     Verify {
         /// Source MongoDB connection URI
         #[arg(short, long, default_value = "mongodb://localhost:27017/?replicaSet=rs0&directConnection=true")]

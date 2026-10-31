@@ -5,7 +5,7 @@
 [![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg?style=flat-square)](LICENSE)
 [![Built with Rust](https://img.shields.io/badge/Built%20with-Rust-orange?style=flat-square&logo=rust&logoColor=white)](https://www.rust-lang.org)
 
-**Verifiable Change Data Capture & Parallel Data Movement for MongoDB** — WiredTiger B-Tree chunk slicing, snapshot-consistent parallel exports via `atClusterTime`, crash-consistent atomic checkpoints, and cryptographic SHA-256 Merkle tree proofs. Written in Rust.
+**Verifiable Change Data Capture & Parallel Data Movement for MongoDB** — WiredTiger B-Tree chunk slicing, snapshot-consistent parallel exports via `atClusterTime`, crash-consistent atomic checkpoints, and cryptographic BLAKE3 Merkle tree proofs. Written in Rust.
 
 > **Part of the [Resplix](https://resplix.com) verifiable data ecosystem.**  
 > Moving data across MongoDB? Use `mongo-stream`. Moving data across PostgreSQL? Check out [`pg-stream`](https://github.com/resplix/pg-stream) for physical `ctid` heap page slicing.
@@ -20,7 +20,7 @@
   - [1. WiredTiger Storage Engine Slicing (`splitVector`)](#1-wiredtiger-storage-engine-slicing-splitvector)
   - [2. Global Snapshot Anchor (`atClusterTime`)](#2-global-snapshot-anchor-atclustertime)
   - [3. Crash-Consistent Atomic JSON Checkpoints](#3-crash-consistent-atomic-json-checkpoints)
-  - [4. Cryptographic SHA-256 Merkle Tree Integrity](#4-cryptographic-sha-256-merkle-tree-integrity)
+  - [4. Cryptographic BLAKE3 Merkle Tree Integrity](#4-cryptographic-blake3-merkle-tree-integrity)
   - [5. Zero-Downtime Live CDC Handover](#5-zero-downtime-live-cdc-handover)
 - [End-to-End Validation & Empirical Results](#end-to-end-validation--empirical-results)
   - [7-Stage Test Pipeline Breakdown](#7-stage-test-pipeline-breakdown)
@@ -44,7 +44,7 @@
 1. **Parallel Snapshot Export**: Slices collections into discrete, non-overlapping partitions using WiredTiger internal B-Tree page splits.
 2. **Global Snapshot Consistency**: Anchors all concurrent readers to a single immutable cluster timestamp using `atClusterTime` read concerns.
 3. **Fault-Tolerant Crash Resumption**: Persists atomic state to disk so sudden worker crashes (SIGKILL, OOM, network partition) resume without restarting.
-4. **Verifiable Data Movement**: Builds deterministic SHA-256 Merkle trees across all documents and chunk partitions, providing mathematical proof of zero data corruption or tampering without streaming terabytes back over the WAN.
+4. **Verifiable Data Movement**: Builds deterministic BLAKE3 Merkle trees across all documents and chunk partitions, providing mathematical proof of zero data corruption or tampering without streaming terabytes back over the WAN.
 5. **Continuous CDC Streaming**: Seamlessly transitions from historical snapshot export into live change stream listening with resume tokens.
 
 ---
@@ -84,7 +84,7 @@ Enterprise database migrations and backup/restore pipelines at multi-terabyte sc
                     │                    │                    │
                     ▼                    ▼                    ▼
             [ Merkle Tree 0 ]    [ Merkle Tree 1 ]    [ Merkle Tree 2 ]
-             SHA-256 Leaves       SHA-256 Leaves       SHA-256 Leaves
+              BLAKE3 Leaves        BLAKE3 Leaves        BLAKE3 Leaves
                     │                    │                    │
                     └────────────────────┼────────────────────┘
                                          │
@@ -127,13 +127,13 @@ Large-scale migrations must survive worker termination, spot instance eviction, 
   - **Interrupted chunks** cleanly reset their progress back to the chunk boundary, avoiding double-counting while preserving cryptographic Merkle integrity over the entire partition.
   - Target writes are executed via unordered batch insertions (`ordered(false)`), making batch re-execution strictly idempotent by safely ignoring duplicate key conflicts (`code 11000`).
 
-### 4. Cryptographic SHA-256 Merkle Tree Integrity
+### 4. Cryptographic BLAKE3 Merkle Tree Integrity
 
-Data movement cannot rely on row-count heuristics. `mongo-stream` implements a cryptographic Merkle tree engine:
+Data movement cannot rely on row-count heuristics. `mongo-stream` implements a cryptographic BLAKE3 Merkle tree engine:
 
-1. **Deterministic Document Hashing**: Each document is serialized into canonical BSON bytes and hashed into a 32-byte SHA-256 leaf.
-2. **Chunk Merkle Roots**: Leaf hashes are reduced in pairwise layers following Bitcoin/standard Merkle tree rules (duplicating the odd node if unbalanced):
-   $$H_{\text{parent}} = \text{SHA256}(H_{\text{left}} \parallel H_{\text{right}})$$
+1. **Deterministic Document Hashing**: Each document is serialized into canonical BSON bytes and hashed into a 32-byte BLAKE3 leaf with SIMD hardware acceleration.
+2. **Chunk Merkle Roots**: Leaf hashes are reduced in pairwise layers:
+   $$H_{\text{parent}} = \text{BLAKE3}(H_{\text{left}} \parallel H_{\text{right}})$$
 3. **Global Collection Root**: Once all chunks finish, their chunk roots are collected in sequential index order ($0..N$) and hashed into a single **Global Merkle Root**.
 4. **Target Verification Without WAN Re-Read**: The `verify` command scans the target database chunk by chunk, computes target Merkle roots, and verifies equality against the source checkpoint. If even a single byte or field is altered, the Merkle root mismatch pinpoints the exact chunk that failed.
 
@@ -158,7 +158,7 @@ The end-to-end test suite (`bash test/test-migration.sh` or `make e2e`) spins up
 [2/7] Seeding source collection with 5,000 documents
 [3/7] Inspecting WiredTiger internals & chunk partition plan
 [4/7] Snapshot-consistent parallel migration with concurrency=4
-[5/7] Cryptographic SHA-256 Merkle root verification (Source == Target)
+[5/7] Cryptographic BLAKE3 Merkle root verification (Source == Target)
 [6/7] Simulating sudden process crash (SIGKILL mid-migration) & resumption
 [7/7] Live CDC mutation streaming with resume token validation
 ```
@@ -231,7 +231,7 @@ mongo-stream/
 │   ├── coordinator/              # Parallel worker orchestration & Merkle rollup
 │   ├── chunk/                    # WiredTiger splitVector analyzer & range generator
 │   ├── shard/                    # Atomic checkpoint manager & crash resumption state
-│   ├── migrate/                  # Chunk migrator, SHA-256 Merkle tree & target verifier
+│   ├── migrate/                  # Chunk migrator, BLAKE3 Merkle tree & target verifier
 │   ├── oplog/                    # CDC Change Stream listener, resume token manager & applier
 │   └── snapshot/                 # atClusterTime snapshot anchor helpers
 └── test/

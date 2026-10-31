@@ -63,7 +63,7 @@ $BIN migrate \
   --chunk-size-mb 1 \
   --batch-size 500
 
-echo "[5/7] Verifying data integrity and SHA-256 Merkle root..."
+echo "[5/7] Verifying data integrity and BLAKE3 Merkle root..."
 $BIN verify \
   --source "${SOURCE_URI}" \
   --target "${TARGET_URI}" \
