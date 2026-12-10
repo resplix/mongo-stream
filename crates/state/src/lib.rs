@@ -2,8 +2,13 @@ use std::{marker::PhantomData, path::Path};
 
 use anyhow::{Result, bail};
 use mongodb::bson;
-use serde::{Serialize, de::DeserializeOwned};
+use serde::{Deserialize, Serialize, de::DeserializeOwned};
 use wal_rs::{AppendOutcome, Writer};
+
+#[derive(Serialize, Deserialize)]
+struct Entry<T> {
+    record: T,
+}
 
 /// A typed journal. Acknowledgement follows publication of the durable prefix.
 pub struct Journal<T> {
@@ -37,12 +42,15 @@ impl<T: Serialize + DeserializeOwned> Journal<T> {
     pub fn replay(&self) -> impl Iterator<Item = Result<(u64, T)>> + '_ {
         self.writer.replay().map(|frame| {
             let frame = frame?;
-            Ok((frame.sequence_id, bson::from_slice(&frame.payload)?))
+            Ok((
+                frame.sequence_id,
+                bson::from_slice::<Entry<T>>(&frame.payload)?.record,
+            ))
         })
     }
 
     pub fn append(&mut self, record: &T) -> Result<u64> {
-        let payload = bson::to_vec(record)?;
+        let payload = bson::to_vec(&Entry { record })?;
         let sequence = self.writer.next_sequence_id();
         let result = self.writer.append(payload)?;
         if !matches!(result, AppendOutcome::WrittenNotSynced) {
