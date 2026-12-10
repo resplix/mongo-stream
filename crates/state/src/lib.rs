@@ -19,7 +19,10 @@ impl<T: Serialize + DeserializeOwned> Journal<T> {
             record?;
             total += 1;
         }
-        let mut journal = Self { writer, kind: PhantomData };
+        let mut journal = Self {
+            writer,
+            kind: PhantomData,
+        };
         let complete = journal.writer.next_sequence_id();
         if complete > total {
             if complete - total != 1 {
