@@ -7,10 +7,12 @@
 //! 3. Idempotent CDC event applier for live replication and Point-In-Time Recovery (PITR).
 
 use futures::stream::Stream;
-use mongodb::bson::{doc, Document, Timestamp};
-use mongodb::change_stream::event::{ChangeStreamEvent, ResumeToken};
-use mongodb::options::{ChangeStreamOptions, CursorType, FindOptions, FullDocumentType};
 use mongodb::Client;
+use mongodb::bson::{Document, Timestamp, doc};
+use mongodb::change_stream::event::{ChangeStreamEvent, ResumeToken};
+use mongodb::options::{
+    ChangeStreamOptions, CursorType, FindOptions, FullDocumentType, WriteConcern,
+};
 use serde::{Deserialize, Serialize};
 use std::pin::Pin;
 use std::task::{Context, Poll};
@@ -84,8 +86,31 @@ impl CdcStreamer {
         start_cluster_time: Option<Timestamp>,
         resume_after: Option<ResumeToken>,
     ) -> Result<CdcChangeStream, OplogError> {
+        self.open_stream(start_cluster_time, resume_after, false)
+            .await
+    }
+
+    pub async fn open_journal_stream(
+        &self,
+        start_cluster_time: Timestamp,
+        resume_after: Option<ResumeToken>,
+    ) -> Result<CdcChangeStream, OplogError> {
+        self.open_stream(Some(start_cluster_time), resume_after, true)
+            .await
+    }
+
+    async fn open_stream(
+        &self,
+        start_cluster_time: Option<Timestamp>,
+        resume_after: Option<ResumeToken>,
+        journal: bool,
+    ) -> Result<CdcChangeStream, OplogError> {
         let mut opts = ChangeStreamOptions::default();
-        opts.full_document = Some(FullDocumentType::UpdateLookup);
+        if journal {
+            opts.show_expanded_events = Some(true);
+        } else {
+            opts.full_document = Some(FullDocumentType::UpdateLookup);
+        }
 
         if let Some(token) = resume_after {
             info!("Resuming change stream using resume token");
@@ -126,7 +151,10 @@ impl CdcStreamer {
         if let Some(coll) = &self.collection_name {
             filter.insert("ns", format!("{}.{}", self.db_name, coll));
         } else {
-            filter.insert("ns", doc! { "$regex": format!("^{}\\.", regex_escape(&self.db_name)) });
+            filter.insert(
+                "ns",
+                doc! { "$regex": format!("^{}\\.", regex_escape(&self.db_name)) },
+            );
         }
 
         let opts = FindOptions::builder()
@@ -180,14 +208,17 @@ impl Stream for CdcChangeStream {
                     None => ("unknown".into(), "".into()),
                 };
 
-                let update_desc = event.update_description.map(|ud| {
-                    let mut d = Document::new();
-                    d.insert("updatedFields", ud.updated_fields);
-                    if !ud.removed_fields.is_empty() {
-                        d.insert("removedFields", ud.removed_fields);
-                    }
-                    d
-                });
+                let update_desc = match event.update_description {
+                    Some(description) => match mongodb::bson::to_document(&description) {
+                        Ok(document) => Some(document),
+                        Err(err) => {
+                            return Poll::Ready(Some(Err(OplogError::InvalidFormat(
+                                err.to_string(),
+                            ))));
+                        }
+                    },
+                    None => None,
+                };
 
                 let cdc_event = CdcEvent {
                     resume_token: Some(resume_token),
@@ -263,6 +294,8 @@ impl Stream for OplogTailStream {
     }
 }
 
+pub const RECEIPT_COLLECTION: &str = "_mongo_stream_receipts";
+
 /// Idempotent event applier that replicates mutations to target database.
 pub struct CdcApplier {
     client: Client,
@@ -271,6 +304,119 @@ pub struct CdcApplier {
 impl CdcApplier {
     pub fn new(client: Client) -> Self {
         Self { client }
+    }
+
+    /// Atomically apply a change and record its source token on the destination.
+    pub async fn apply_with_receipt(
+        &self,
+        identity: &str,
+        event: &CdcEvent,
+    ) -> Result<(), OplogError> {
+        let invalid = |message: &str| OplogError::InvalidFormat(message.to_owned());
+        let token = event
+            .resume_token
+            .as_ref()
+            .ok_or_else(|| invalid("missing resume token"))?;
+        let token = mongodb::bson::to_bson(token)
+            .map_err(|err| OplogError::InvalidFormat(err.to_string()))?;
+        let key = doc! { "job": identity, "token": token };
+        let filter = event
+            .document_key
+            .as_ref()
+            .ok_or_else(|| invalid("missing document key"))?;
+        let db = self.client.database(&event.db);
+        let receipts = db.collection::<Document>(RECEIPT_COLLECTION);
+        let collection = db.collection::<Document>(&event.collection);
+        let mut session = self.client.start_session().await?;
+        session
+            .start_transaction()
+            .write_concern(WriteConcern::majority())
+            .await?;
+
+        if receipts
+            .find_one(doc! {"_id": &key})
+            .session(&mut session)
+            .await?
+            .is_some()
+        {
+            session.abort_transaction().await?;
+            return Ok(());
+        }
+
+        match event.op_type {
+            CdcOpType::Insert | CdcOpType::Replace => {
+                let document = event
+                    .full_document
+                    .as_ref()
+                    .ok_or_else(|| invalid("missing insert or replacement document"))?;
+                collection
+                    .replace_one(filter.clone(), document)
+                    .upsert(true)
+                    .session(&mut session)
+                    .await?;
+            }
+            CdcOpType::Update => {
+                let delta = event
+                    .update_description
+                    .as_ref()
+                    .ok_or_else(|| invalid("missing update description"))?;
+                if delta
+                    .get_array("truncatedArrays")
+                    .is_ok_and(|array| !array.is_empty())
+                    || delta
+                        .get_document("disambiguatedPaths")
+                        .is_ok_and(|paths| !paths.is_empty())
+                {
+                    return Err(invalid(
+                        "array truncation or ambiguous update path requires a new baseline",
+                    ));
+                }
+                let mut update = Document::new();
+                if let Ok(fields) = delta.get_document("updatedFields") {
+                    if !fields.is_empty() {
+                        update.insert("$set", fields.clone());
+                    }
+                }
+                if let Ok(fields) = delta.get_array("removedFields") {
+                    let mut unset = Document::new();
+                    for field in fields {
+                        unset.insert(
+                            field
+                                .as_str()
+                                .ok_or_else(|| invalid("invalid removed field"))?,
+                            "",
+                        );
+                    }
+                    if !unset.is_empty() {
+                        update.insert("$unset", unset);
+                    }
+                }
+                if !update.is_empty() {
+                    let result = collection
+                        .update_one(filter.clone(), update)
+                        .session(&mut session)
+                        .await?;
+                    if result.matched_count != 1 {
+                        return Err(invalid(
+                            "update target is missing; restore the source baseline first",
+                        ));
+                    }
+                }
+            }
+            CdcOpType::Delete => {
+                collection
+                    .delete_one(filter.clone())
+                    .session(&mut session)
+                    .await?;
+            }
+            _ => return Err(invalid("unsupported change-stream operation")),
+        }
+        receipts
+            .insert_one(doc! { "_id": key })
+            .session(&mut session)
+            .await?;
+        session.commit_transaction().await?;
+        Ok(())
     }
 
     /// Apply a single CDC mutation to the target MongoDB instance idempotently.

@@ -5,11 +5,10 @@
 
 use migrate::{ChunkMigrator, MerkleTree, MigrateError};
 use mongodb::Client;
-use oplog::{CdcApplier, CdcStreamer};
 use shard::CheckpointManager;
 use snapshot::SnapshotAnchor;
-use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Instant;
 use thiserror::Error;
 use tokio::sync::Semaphore;
@@ -161,54 +160,6 @@ impl Coordinator {
 
         Ok(global_root)
     }
-
-    /// Run continuous CDC replication starting from the snapshot timestamp.
-    /// Used for Point-In-Time Recovery (PITR) and live streaming.
-    pub async fn run_cdc_stream(
-        &self,
-        start_cluster_time: Option<mongodb::bson::Timestamp>,
-        max_events: Option<u64>,
-    ) -> Result<u64, CoordinatorError> {
-        let streamer = CdcStreamer::new(
-            self.source_client.clone(),
-            self.config.db.clone(),
-            Some(self.config.collection.clone()),
-        );
-
-        let target_applier = self.target_client.as_ref().map(|c| CdcApplier::new(c.clone()));
-        let mut change_stream = streamer.open_change_stream(start_cluster_time, None).await?;
-
-        info!(
-            db = %self.config.db,
-            collection = %self.config.collection,
-            "CDC streaming active; listening for live database mutations"
-        );
-
-        use futures::StreamExt;
-        let mut event_count: u64 = 0;
-
-        while let Some(event_res) = change_stream.next().await {
-            let event = event_res?;
-            event_count += 1;
-
-            if let Some(applier) = &target_applier {
-                applier.apply(&event).await?;
-            }
-
-            info!(
-                op = ?event.op_type,
-                ts = %format!("Timestamp({}, {})", event.cluster_time.time, event.cluster_time.increment),
-                "Applied CDC mutation"
-            );
-
-            if let Some(max) = max_events {
-                if event_count >= max {
-                    info!(events = event_count, "Reached maximum event count; stopping stream");
-                    break;
-                }
-            }
-        }
-
-        Ok(event_count)
-    }
 }
+
+pub mod cdc;

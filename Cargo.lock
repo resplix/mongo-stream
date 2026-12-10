@@ -1217,6 +1217,7 @@ name = "mongo-stream"
 version = "0.1.0"
 dependencies = [
  "anyhow",
+ "blake3",
  "chunk",
  "clap",
  "coordinator",
@@ -1229,6 +1230,7 @@ dependencies = [
  "serde_json",
  "shard",
  "snapshot",
+ "tempfile",
  "thiserror 1.0.69",
  "tokio",
  "tracing",
@@ -1373,7 +1375,6 @@ version = "0.1.0"
 dependencies = [
  "anyhow",
  "futures",
- "mongo-stream-state",
  "mongodb",
  "serde",
  "serde_json",
@@ -1810,9 +1811,11 @@ dependencies = [
  "chunk",
  "mongo-stream-state",
  "mongodb",
+ "resplix-wal-rs",
  "serde",
  "serde_json",
  "snapshot",
+ "tempfile",
  "thiserror 1.0.69",
  "tokio",
  "tracing",

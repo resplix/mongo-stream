@@ -8,9 +8,9 @@
 
 use chunk::ChunkRange;
 use futures::StreamExt;
-use mongodb::bson::{doc, Bson, Document};
-use mongodb::options::{FindOptions, InsertManyOptions};
 use mongodb::Client;
+use mongodb::bson::{Bson, Document, doc};
+use mongodb::options::{FindOptions, InsertManyOptions};
 use serde::{Deserialize, Serialize};
 use shard::CheckpointManager;
 use snapshot::SnapshotAnchor;
@@ -162,15 +162,12 @@ impl ChunkMigrator {
         last_processed_id: Option<Bson>,
         snapshot: &SnapshotAnchor,
     ) -> Result<ChunkMigrateStats, MigrateError> {
-        let source_coll = self
-            .source_client
-            .database(&self.db_name)
-            .collection::<Document>(&self.coll_name);
+        let source_coll = self.source_client.database(&self.db_name);
 
-        let target_coll = self
-            .target_client
-            .as_ref()
-            .map(|c| c.database(&self.db_name).collection::<Document>(&self.coll_name));
+        let target_coll = self.target_client.as_ref().map(|c| {
+            c.database(&self.db_name)
+                .collection::<Document>(&self.coll_name)
+        });
 
         // Determine filter based on whether resuming intra-chunk
         let filter = match &last_processed_id {
@@ -186,13 +183,13 @@ impl ChunkMigrator {
         };
 
         // Snapshot read concern guarantees all chunks see the identical point in time
-        let opts = FindOptions::builder()
-            .batch_size(self.batch_size)
-            .read_concern(snapshot.to_read_concern())
-            .sort(doc! { "_id": 1 })
-            .build();
-
-        let mut cursor = source_coll.find(filter).with_options(opts).await?;
+        let mut command = snapshot.build_find_command(
+            &self.coll_name,
+            filter,
+            i32::try_from(self.batch_size).unwrap_or(i32::MAX),
+        );
+        command.insert("sort", doc! { "_id": 1 });
+        let mut cursor = source_coll.run_cursor_command(command).await?;
         let mut merkle_tree = MerkleTree::new();
         let mut chunk_docs: u64 = 0;
         let mut chunk_bytes: u64 = 0;
@@ -220,7 +217,10 @@ impl ChunkMigrator {
                 }
 
                 // Checkpoint intra-chunk progress
-                let batch_bytes: u64 = batch_buffer.iter().map(|d| d.to_string().len() as u64).sum();
+                let batch_bytes: u64 = batch_buffer
+                    .iter()
+                    .map(|d| d.to_string().len() as u64)
+                    .sum();
                 self.checkpoint_mgr
                     .update_chunk_progress(
                         &chunk.id,
@@ -246,7 +246,10 @@ impl ChunkMigrator {
                 }
             }
 
-            let batch_bytes: u64 = batch_buffer.iter().map(|d| d.to_string().len() as u64).sum();
+            let batch_bytes: u64 = batch_buffer
+                .iter()
+                .map(|d| d.to_string().len() as u64)
+                .sum();
             self.checkpoint_mgr
                 .update_chunk_progress(
                     &chunk.id,
@@ -285,7 +288,11 @@ impl ChunkMigrator {
         batch: &[Document],
     ) -> Result<(), MigrateError> {
         let opts = InsertManyOptions::builder().ordered(false).build();
-        match target_coll.insert_many(batch.to_vec()).with_options(opts).await {
+        match target_coll
+            .insert_many(batch.to_vec())
+            .with_options(opts)
+            .await
+        {
             Ok(_) => Ok(()),
             Err(e) => {
                 // In unordered insert_many, if some documents already exist (e.g. from prior partial run),
@@ -368,7 +375,10 @@ impl MigrationVerifier {
 
             for c in chunks {
                 let opts = FindOptions::builder().sort(doc! { "_id": 1 }).build();
-                let mut cursor = target_coll.find(c.chunk.to_filter()).with_options(opts).await?;
+                let mut cursor = target_coll
+                    .find(c.chunk.to_filter())
+                    .with_options(opts)
+                    .await?;
                 let mut chunk_tree = MerkleTree::new();
                 while let Some(doc_result) = cursor.next().await {
                     let doc = doc_result?;
@@ -473,10 +483,8 @@ mod tests {
         let chunk1_root = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";
         let chunk2_root = "fedcba9876543210fedcba9876543210fedcba9876543210fedcba9876543210";
 
-        let global = MerkleTree::compute_global_root(&[
-            chunk1_root.to_string(),
-            chunk2_root.to_string(),
-        ]);
+        let global =
+            MerkleTree::compute_global_root(&[chunk1_root.to_string(), chunk2_root.to_string()]);
         assert_eq!(global.len(), 64);
     }
 }

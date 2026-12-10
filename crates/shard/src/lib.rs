@@ -1,23 +1,22 @@
 //! Shard planner and atomic checkpoint manager.
 //!
 //! Provides crash-consistent persistence for TB/PB migrations and CDC streams.
-//! State is written to temporary files and atomically renamed to prevent corruption.
+//! Checkpoint records are committed to a durable BSON journal.
 //! Upon crash or restart, completed chunks are skipped and in-progress chunks resume
 //! from their last recorded `_id` boundary without re-reading terabytes of data.
 
 use chunk::{ChunkPlan, ChunkRange};
-use mongodb::bson::{Bson, Document, Timestamp};
+use mongo_stream_state::Journal;
+use mongodb::bson::Bson;
 use serde::{Deserialize, Serialize};
 use snapshot::SnapshotAnchor;
 use std::collections::HashMap;
-use std::fs::{self, File};
-use std::io::Write;
+use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::{SystemTime, UNIX_EPOCH};
 use thiserror::Error;
-use tokio::sync::RwLock;
-use tracing::{debug, info};
+use tokio::sync::Mutex;
 
 #[derive(Error, Debug)]
 pub enum CheckpointError {
@@ -25,6 +24,8 @@ pub enum CheckpointError {
     Io(#[from] std::io::Error),
     #[error("JSON serialization error: {0}")]
     Json(#[from] serde_json::Error),
+    #[error("Checkpoint journal: {0}")]
+    Journal(#[from] anyhow::Error),
     #[error("Chunk not found: {0}")]
     ChunkNotFound(String),
     #[error("Checkpoint corrupted: {0}")]
@@ -36,15 +37,9 @@ pub enum CheckpointError {
 #[serde(tag = "type", content = "details")]
 pub enum ChunkStatus {
     Pending,
-    InProgress {
-        last_processed_id: Option<Bson>,
-    },
-    Completed {
-        merkle_root: String,
-    },
-    Failed {
-        error: String,
-    },
+    InProgress { last_processed_id: Option<Bson> },
+    Completed { merkle_root: String },
+    Failed { error: String },
 }
 
 /// State of an individual chunk within the checkpoint.
@@ -82,301 +77,269 @@ pub struct MigrationCheckpoint {
     pub global_merkle_root: Option<String>,
 }
 
-/// Checkpoint state for change data capture (CDC) streaming.
-#[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct CdcCheckpoint {
-    pub stream_id: String,
-    pub db: String,
-    pub collection: Option<String>,
-    pub start_cluster_time: Timestamp,
-    pub last_cluster_time: Timestamp,
-    pub resume_token: Option<Document>,
-    pub events_processed: u64,
-    pub bytes_processed: u64,
-    pub updated_at: u64,
+#[derive(Debug, Serialize, Deserialize)]
+enum Record {
+    Initial(MigrationCheckpoint),
+    Chunk(ChunkCheckpoint),
+    Root(String),
+    ResetPending,
 }
 
-static FLUSH_COUNTER: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
-
-impl CdcCheckpoint {
-    pub fn new(
-        stream_id: String,
-        db: String,
-        collection: Option<String>,
-        start_cluster_time: Timestamp,
-    ) -> Self {
-        let now = now_secs();
-        Self {
-            stream_id,
-            db,
-            collection,
-            start_cluster_time,
-            last_cluster_time: start_cluster_time,
-            resume_token: None,
-            events_processed: 0,
-            bytes_processed: 0,
-            updated_at: now,
+fn apply(state: &mut MigrationCheckpoint, record: Record) {
+    match record {
+        Record::Initial(checkpoint) => *state = checkpoint,
+        Record::Chunk(chunk) => {
+            if let Some(old) = state.chunks.insert(chunk.chunk.id.clone(), chunk.clone()) {
+                state.total_docs_processed -= old.docs_processed;
+                state.total_bytes_processed -= old.bytes_processed;
+            }
+            state.total_docs_processed += chunk.docs_processed;
+            state.total_bytes_processed += chunk.bytes_processed;
+            state.updated_at = chunk.updated_at;
+            if state
+                .chunks
+                .values()
+                .all(|c| matches!(c.status, ChunkStatus::Completed { .. }))
+            {
+                state.status = MigrationStatus::Completed;
+            }
         }
-    }
-
-    /// Atomically persist CDC checkpoint to disk.
-    pub fn save_atomic(&self, path: &Path) -> Result<(), CheckpointError> {
-        if let Some(parent) = path.parent() {
-            fs::create_dir_all(parent)?;
+        Record::Root(root) => state.global_merkle_root = Some(root),
+        Record::ResetPending => {
+            for chunk in state.chunks.values_mut() {
+                if !matches!(chunk.status, ChunkStatus::Completed { .. }) {
+                    chunk.status = ChunkStatus::Pending;
+                    chunk.docs_processed = 0;
+                    chunk.bytes_processed = 0;
+                }
+            }
+            state.total_docs_processed = state
+                .chunks
+                .values()
+                .map(|chunk| chunk.docs_processed)
+                .sum();
+            state.total_bytes_processed = state
+                .chunks
+                .values()
+                .map(|chunk| chunk.bytes_processed)
+                .sum();
         }
-
-        let flush_id = FLUSH_COUNTER.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-        let tmp_path = path.with_extension(format!("tmp.{}.{}", std::process::id(), flush_id));
-        let mut file = File::create(&tmp_path)?;
-        let json = serde_json::to_vec_pretty(self)?;
-        file.write_all(&json)?;
-        file.sync_all()?;
-        fs::rename(&tmp_path, path)?;
-        Ok(())
-    }
-
-    /// Load CDC checkpoint from disk if it exists.
-    pub fn load(path: &Path) -> Result<Option<Self>, CheckpointError> {
-        if !path.exists() {
-            return Ok(None);
-        }
-        let data = fs::read(path)?;
-        let cp: Self = serde_json::from_slice(&data)?;
-        Ok(Some(cp))
     }
 }
 
-/// High-level checkpoint manager coordinating atomic writes and thread-safe updates.
+fn read_records(journal: &Journal<Record>) -> Result<Option<MigrationCheckpoint>, CheckpointError> {
+    let mut records = journal.replay();
+    let Some((_, first)) = records.next().transpose()? else {
+        return Ok(None);
+    };
+    let Record::Initial(mut state) = first else {
+        return Err(CheckpointError::Corrupted(
+            "missing migration checkpoint header".into(),
+        ));
+    };
+    for record in records {
+        let (_, record) = record?;
+        if matches!(record, Record::Initial(_)) {
+            return Err(CheckpointError::Corrupted(
+                "duplicate migration checkpoint header".into(),
+            ));
+        }
+        apply(&mut state, record);
+    }
+    Ok(Some(state))
+}
+
+/// Reads the durable checkpoint, with read compatibility for legacy JSON.
+pub fn read_checkpoint(path: &Path) -> Result<MigrationCheckpoint, CheckpointError> {
+    if path.is_file() {
+        return Ok(serde_json::from_slice(&fs::read(path)?)?);
+    }
+    wal_rs::Manifest::open(path.join("MANIFEST")).map_err(anyhow::Error::from)?;
+    let journal = Journal::open(path)?;
+    read_records(&journal)?
+        .ok_or_else(|| CheckpointError::Corrupted("empty checkpoint journal".into()))
+}
+
 #[derive(Clone)]
 pub struct CheckpointManager {
-    file_path: PathBuf,
-    inner: Arc<RwLock<MigrationCheckpoint>>,
+    path: PathBuf,
+    inner: Arc<Mutex<(MigrationCheckpoint, Journal<Record>)>>,
 }
 
 impl CheckpointManager {
-    /// Initialize or resume from a checkpoint file.
     pub fn load_or_create(
         checkpoint_dir: &Path,
         plan: &ChunkPlan,
         snapshot: SnapshotAnchor,
     ) -> Result<Self, CheckpointError> {
-        fs::create_dir_all(checkpoint_dir)?;
-        let filename = format!("{}_{}_checkpoint.json", plan.db, plan.collection);
-        let file_path = checkpoint_dir.join(filename);
-
-        if file_path.exists() {
-            info!(path = %file_path.display(), "Existing checkpoint detected, loading for resumption");
-            let data = fs::read(&file_path)?;
-            let mut cp: MigrationCheckpoint = serde_json::from_slice(&data)?;
-
-            // Clean up uncompleted chunks so resumption starts fresh for them
-            // without corrupting document counts or Merkle tree boundaries.
-            let mut total_docs = 0;
-            let mut total_bytes = 0;
-            for chunk_cp in cp.chunks.values_mut() {
-                if !matches!(chunk_cp.status, ChunkStatus::Completed { .. }) {
-                    chunk_cp.status = ChunkStatus::Pending;
-                    chunk_cp.docs_processed = 0;
-                    chunk_cp.bytes_processed = 0;
-                } else {
-                    total_docs += chunk_cp.docs_processed;
-                    total_bytes += chunk_cp.bytes_processed;
-                }
-            }
-            cp.total_docs_processed = total_docs;
-            cp.total_bytes_processed = total_bytes;
-
-            return Ok(Self {
-                file_path,
-                inner: Arc::new(RwLock::new(cp)),
-            });
+        let name = format!("{}_{}_checkpoint", plan.db, plan.collection);
+        if name.contains(['/', '\\']) {
+            return Err(CheckpointError::Corrupted(
+                "namespace cannot be used as a checkpoint filename".into(),
+            ));
         }
-
+        let legacy = checkpoint_dir.join(format!("{name}.json"));
+        let path = checkpoint_dir.join(format!("{name}.wal"));
+        let mut journal = Journal::open(&path)?;
         let now = now_secs();
-        let mut chunks_map = HashMap::new();
-        for chunk in &plan.chunks {
-            chunks_map.insert(
-                chunk.id.clone(),
-                ChunkCheckpoint {
-                    chunk: chunk.clone(),
-                    status: ChunkStatus::Pending,
-                    docs_processed: 0,
-                    bytes_processed: 0,
-                    updated_at: now,
-                },
-            );
-        }
-
-        let manifest = MigrationCheckpoint {
-            id: format!("mig_{}_{}", plan.db, now),
-            db: plan.db.clone(),
-            collection: plan.collection.clone(),
-            snapshot,
-            created_at: now,
-            updated_at: now,
-            status: MigrationStatus::InProgress,
-            chunks: chunks_map,
-            total_docs_processed: 0,
-            total_bytes_processed: 0,
-            global_merkle_root: None,
-        };
-
-        // Write initial checkpoint to disk atomically
-        let flush_id = FLUSH_COUNTER.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-        let tmp_path = file_path.with_extension(format!("tmp.{}.{}", std::process::id(), flush_id));
-        let mut file = File::create(&tmp_path)?;
-        let json = serde_json::to_vec_pretty(&manifest)?;
-        file.write_all(&json)?;
-        file.sync_all()?;
-        fs::rename(&tmp_path, &file_path)?;
-
-        let mgr = Self {
-            file_path,
-            inner: Arc::new(RwLock::new(manifest)),
-        };
-        Ok(mgr)
-    }
-
-    /// Read-only snapshot of current state.
-    pub async fn read_snapshot(&self) -> MigrationCheckpoint {
-        self.inner.read().await.clone()
-    }
-
-    /// Return all chunks that still require processing (Pending or InProgress).
-    /// Completed chunks are skipped. In-progress chunks are re-run from their chunk boundary
-    /// to ensure complete cryptographic Merkle tree integrity over the entire partition.
-    pub async fn get_resumption_worklist(&self) -> Vec<(ChunkRange, Option<Bson>)> {
-        let guard = self.inner.read().await;
-        let mut worklist = Vec::new();
-
-        for (_, chunk_cp) in guard.chunks.iter() {
-            match &chunk_cp.status {
-                ChunkStatus::Pending => {
-                    worklist.push((chunk_cp.chunk.clone(), None));
+        let mut checkpoint = match read_records(&journal)? {
+            Some(state) => state,
+            None => {
+                let state = if legacy.is_file() {
+                    serde_json::from_slice(&fs::read(&legacy)?)?
+                } else {
+                    MigrationCheckpoint {
+                        id: format!("mig_{}_{now}", plan.db),
+                        db: plan.db.clone(),
+                        collection: plan.collection.clone(),
+                        snapshot,
+                        created_at: now,
+                        updated_at: now,
+                        status: MigrationStatus::InProgress,
+                        chunks: plan
+                            .chunks
+                            .iter()
+                            .map(|chunk| {
+                                (
+                                    chunk.id.clone(),
+                                    ChunkCheckpoint {
+                                        chunk: chunk.clone(),
+                                        status: ChunkStatus::Pending,
+                                        docs_processed: 0,
+                                        bytes_processed: 0,
+                                        updated_at: now,
+                                    },
+                                )
+                            })
+                            .collect(),
+                        total_docs_processed: 0,
+                        total_bytes_processed: 0,
+                        global_merkle_root: None,
+                    }
+                };
+                if state.db != plan.db || state.collection != plan.collection {
+                    return Err(CheckpointError::Corrupted(
+                        "checkpoint namespace differs".into(),
+                    ));
                 }
-                ChunkStatus::InProgress { .. } => {
-                    worklist.push((chunk_cp.chunk.clone(), None));
-                }
-                ChunkStatus::Completed { .. } => {
-                    // Skip already migrated and cryptographically verified chunks
-                }
-                ChunkStatus::Failed { .. } => {
-                    worklist.push((chunk_cp.chunk.clone(), None));
-                }
+                journal.append(&Record::Initial(state.clone()))?;
+                state
             }
+        };
+        if checkpoint.db != plan.db || checkpoint.collection != plan.collection {
+            return Err(CheckpointError::Corrupted(
+                "checkpoint namespace differs".into(),
+            ));
         }
-
-        worklist.sort_by_key(|(chunk, _)| chunk.index);
-        worklist
+        if checkpoint.chunks.values().any(|chunk| {
+            !matches!(
+                chunk.status,
+                ChunkStatus::Pending | ChunkStatus::Completed { .. }
+            )
+        }) {
+            journal.append(&Record::ResetPending)?;
+            apply(&mut checkpoint, Record::ResetPending);
+        }
+        Ok(Self {
+            path,
+            inner: Arc::new(Mutex::new((checkpoint, journal))),
+        })
     }
 
-    /// Record intra-chunk progress atomically.
-    pub async fn update_chunk_progress(
-        &self,
-        chunk_id: &str,
-        last_id: Option<Bson>,
-        docs_delta: u64,
-        bytes_delta: u64,
-    ) -> Result<(), CheckpointError> {
-        let mut guard = self.inner.write().await;
-        if let Some(chunk_cp) = guard.chunks.get_mut(chunk_id) {
-            chunk_cp.status = ChunkStatus::InProgress {
-                last_processed_id: last_id,
-            };
-            chunk_cp.docs_processed += docs_delta;
-            chunk_cp.bytes_processed += bytes_delta;
-            chunk_cp.updated_at = now_secs();
-        }
-
-        guard.total_docs_processed += docs_delta;
-        guard.total_bytes_processed += bytes_delta;
-        guard.updated_at = now_secs();
-        drop(guard);
-
-        self.flush().await
+    pub fn path(&self) -> &Path {
+        &self.path
     }
 
-    /// Mark an individual chunk as completed with its cryptographic Merkle root.
-    pub async fn mark_chunk_completed(
-        &self,
-        chunk_id: &str,
-        merkle_root: String,
-    ) -> Result<(), CheckpointError> {
-        let mut guard = self.inner.write().await;
-        if let Some(chunk_cp) = guard.chunks.get_mut(chunk_id) {
-            chunk_cp.status = ChunkStatus::Completed { merkle_root };
-            chunk_cp.updated_at = now_secs();
-        }
+    pub async fn read_snapshot(&self) -> MigrationCheckpoint {
+        self.inner.lock().await.0.clone()
+    }
 
-        // Check if all chunks completed
-        let all_done = guard
+    pub async fn get_resumption_worklist(&self) -> Vec<(ChunkRange, Option<Bson>)> {
+        let guard = self.inner.lock().await;
+        let mut work: Vec<_> = guard
+            .0
             .chunks
             .values()
-            .all(|c| matches!(c.status, ChunkStatus::Completed { .. }));
-        if all_done {
-            guard.status = MigrationStatus::Completed;
-        }
-
-        guard.updated_at = now_secs();
-        drop(guard);
-
-        self.flush().await
+            .filter(|chunk| !matches!(chunk.status, ChunkStatus::Completed { .. }))
+            .map(|chunk| (chunk.chunk.clone(), None))
+            .collect();
+        work.sort_by_key(|(chunk, _)| chunk.index);
+        work
     }
 
-    /// Mark an individual chunk as failed.
-    pub async fn mark_chunk_failed(
+    async fn update(
         &self,
-        chunk_id: &str,
-        error_msg: String,
+        create: impl FnOnce(&MigrationCheckpoint) -> Result<Record, CheckpointError> + Send + 'static,
     ) -> Result<(), CheckpointError> {
-        let mut guard = self.inner.write().await;
-        if let Some(chunk_cp) = guard.chunks.get_mut(chunk_id) {
-            chunk_cp.status = ChunkStatus::Failed {
-                error: error_msg.clone(),
-            };
-            chunk_cp.updated_at = now_secs();
-        }
-        guard.updated_at = now_secs();
-        drop(guard);
-
-        self.flush().await
-    }
-
-    /// Save global Merkle root over all chunks.
-    pub async fn set_global_merkle_root(&self, root: String) -> Result<(), CheckpointError> {
-        let mut guard = self.inner.write().await;
-        guard.global_merkle_root = Some(root);
-        guard.updated_at = now_secs();
-        drop(guard);
-
-        self.flush().await
-    }
-
-    /// Asynchronous flush to disk via atomic write and rename.
-    pub async fn flush(&self) -> Result<(), CheckpointError> {
-        let guard = self.inner.read().await;
-        let json = serde_json::to_vec_pretty(&*guard)?;
-        let file_path = self.file_path.clone();
-        drop(guard);
-
-        tokio::task::spawn_blocking(move || -> Result<(), CheckpointError> {
-            if let Some(parent) = file_path.parent() {
-                fs::create_dir_all(parent)?;
-            }
-            let flush_id = FLUSH_COUNTER.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-            let tmp_path = file_path.with_extension(format!("tmp.{}.{}", std::process::id(), flush_id));
-            let mut file = File::create(&tmp_path)?;
-            file.write_all(&json)?;
-            file.sync_all()?;
-            fs::rename(&tmp_path, &file_path)?;
-            debug!(path = %file_path.display(), "Checkpoint flushed atomically");
+        let inner = self.inner.clone();
+        tokio::task::spawn_blocking(move || {
+            let mut guard = inner.blocking_lock();
+            let record = create(&guard.0)?;
+            guard.1.append(&record)?;
+            apply(&mut guard.0, record);
             Ok(())
         })
         .await
-        .map_err(|e| CheckpointError::Io(std::io::Error::new(std::io::ErrorKind::Other, e)))?
+        .map_err(anyhow::Error::from)?
     }
 
+    async fn update_chunk(
+        &self,
+        id: &str,
+        update: impl FnOnce(&mut ChunkCheckpoint) + Send + 'static,
+    ) -> Result<(), CheckpointError> {
+        let id = id.to_owned();
+        self.update(move |state| {
+            let mut chunk = state
+                .chunks
+                .get(&id)
+                .cloned()
+                .ok_or(CheckpointError::ChunkNotFound(id))?;
+            update(&mut chunk);
+            chunk.updated_at = now_secs();
+            Ok(Record::Chunk(chunk))
+        })
+        .await
+    }
 
+    pub async fn update_chunk_progress(
+        &self,
+        id: &str,
+        last_id: Option<Bson>,
+        docs: u64,
+        bytes: u64,
+    ) -> Result<(), CheckpointError> {
+        self.update_chunk(id, move |chunk| {
+            chunk.status = ChunkStatus::InProgress {
+                last_processed_id: last_id,
+            };
+            chunk.docs_processed += docs;
+            chunk.bytes_processed += bytes;
+        })
+        .await
+    }
+
+    pub async fn mark_chunk_completed(
+        &self,
+        id: &str,
+        merkle_root: String,
+    ) -> Result<(), CheckpointError> {
+        self.update_chunk(id, move |chunk| {
+            chunk.status = ChunkStatus::Completed { merkle_root }
+        })
+        .await
+    }
+
+    pub async fn mark_chunk_failed(&self, id: &str, error: String) -> Result<(), CheckpointError> {
+        self.update_chunk(id, move |chunk| {
+            chunk.status = ChunkStatus::Failed { error }
+        })
+        .await
+    }
+
+    pub async fn set_global_merkle_root(&self, root: String) -> Result<(), CheckpointError> {
+        self.update(move |_| Ok(Record::Root(root))).await
+    }
 }
 
 fn now_secs() -> u64 {
@@ -390,11 +353,12 @@ fn now_secs() -> u64 {
 mod tests {
     use super::*;
     use chunk::ChunkRange;
+    use mongodb::bson::Timestamp;
 
     #[tokio::test]
     async fn test_atomic_checkpoint_persistence_and_resumption() {
-        let tmp_dir = std::env::temp_dir().join(format!("mongo_stream_test_{}", now_secs()));
-        let _ = fs::create_dir_all(&tmp_dir);
+        let temp = tempfile::tempdir().unwrap();
+        let tmp_dir = temp.path();
         let plan = ChunkPlan {
             db: "test_db".to_string(),
             collection: "benchmark".to_string(),
@@ -414,7 +378,7 @@ mod tests {
         });
 
         // 1. Create initial checkpoint
-        let mgr = CheckpointManager::load_or_create(&tmp_dir, &plan, snapshot.clone()).unwrap();
+        let mgr = CheckpointManager::load_or_create(tmp_dir, &plan, snapshot.clone()).unwrap();
         let work = mgr.get_resumption_worklist().await;
         assert_eq!(work.len(), 2);
 
@@ -428,9 +392,12 @@ mod tests {
             .await
             .unwrap();
 
+        let path = mgr.path().to_owned();
+        drop(mgr);
+        assert_eq!(read_checkpoint(&path).unwrap().total_docs_processed, 50);
+
         // 4. Reload from disk to simulate crash recovery
-        let mgr_resumed =
-            CheckpointManager::load_or_create(&tmp_dir, &plan, snapshot).unwrap();
+        let mgr_resumed = CheckpointManager::load_or_create(tmp_dir, &plan, snapshot).unwrap();
         let resumed_work = mgr_resumed.get_resumption_worklist().await;
 
         // Chunk 0 must NOT be in the worklist because it was completed!
@@ -438,7 +405,5 @@ mod tests {
         let (resumed_chunk, last_id) = &resumed_work[0];
         assert_eq!(resumed_chunk.id, "chunk-00001");
         assert_eq!(last_id, &None);
-
-        let _ = fs::remove_dir_all(&tmp_dir);
     }
 }

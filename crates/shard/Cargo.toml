@@ -15,3 +15,7 @@ anyhow.workspace = true
 thiserror.workspace = true
 tracing.workspace = true
 mongo-stream-state = { path = "../state" }
+wal_rs.workspace = true
+
+[dev-dependencies]
+tempfile.workspace = true

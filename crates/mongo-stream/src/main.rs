@@ -4,12 +4,12 @@ use anyhow::{Context, Result};
 use clap::{Parser, Subcommand};
 use coordinator::{Coordinator, CoordinatorConfig};
 use migrate::MigrationVerifier;
-use mongodb::options::ClientOptions;
 use mongodb::Client;
+use mongodb::options::ClientOptions;
 use shard::CheckpointManager;
 use snapshot::SnapshotAnchor;
 use std::path::{Path, PathBuf};
-use tracing::{error, info, Level};
+use tracing::{Level, error, info};
 use tracing_subscriber::FmtSubscriber;
 
 #[derive(Parser, Debug)]
@@ -31,7 +31,11 @@ enum Commands {
     /// Inspect WiredTiger B-tree internals and chunk partition plan without migrating
     Plan {
         /// Source MongoDB connection URI
-        #[arg(short, long, default_value = "mongodb://localhost:27017/?replicaSet=rs0&directConnection=true")]
+        #[arg(
+            short,
+            long,
+            default_value = "mongodb://localhost:27017/?replicaSet=rs0&directConnection=true"
+        )]
         source: String,
 
         /// Database name
@@ -50,7 +54,11 @@ enum Commands {
     /// Run snapshot-consistent parallel migration with WiredTiger chunk slicing and checkpoint resumption
     Migrate {
         /// Source MongoDB connection URI
-        #[arg(short, long, default_value = "mongodb://localhost:27017/?replicaSet=rs0&directConnection=true")]
+        #[arg(
+            short,
+            long,
+            default_value = "mongodb://localhost:27017/?replicaSet=rs0&directConnection=true"
+        )]
         source: String,
 
         /// Target MongoDB connection URI (optional; omit for read-only benchmark)
@@ -77,7 +85,7 @@ enum Commands {
         #[arg(long, default_value = "1000")]
         batch_size: u32,
 
-        /// Directory to store atomic JSON checkpoints
+        /// Directory to store durable migration journals
         #[arg(long, default_value = ".checkpoints")]
         checkpoint_dir: PathBuf,
 
@@ -86,10 +94,14 @@ enum Commands {
         stream_after: bool,
     },
 
-    /// Live Change Data Capture (CDC) streaming using Change Streams / Oplog with resume tokens
+    /// Stream MongoDB changes through a durable local journal
     Stream {
         /// Source MongoDB connection URI
-        #[arg(short, long, default_value = "mongodb://localhost:27017/?replicaSet=rs0&directConnection=true")]
+        #[arg(
+            short,
+            long,
+            default_value = "mongodb://localhost:27017/?replicaSet=rs0&directConnection=true"
+        )]
         source: String,
 
         /// Target MongoDB connection URI (optional; mutations will be applied to target if supplied)
@@ -104,6 +116,10 @@ enum Commands {
         #[arg(short, long, default_value = "benchmark")]
         collection: String,
 
+        /// Directory for this stream's WAL (defaults to a job-specific directory)
+        #[arg(long)]
+        state_dir: Option<PathBuf>,
+
         /// Maximum events to stream before stopping (optional)
         #[arg(long)]
         max_events: Option<u64>,
@@ -112,11 +128,19 @@ enum Commands {
     /// Cryptographically verify document counts and BLAKE3 Merkle tree integrity
     Verify {
         /// Source MongoDB connection URI
-        #[arg(short, long, default_value = "mongodb://localhost:27017/?replicaSet=rs0&directConnection=true")]
+        #[arg(
+            short,
+            long,
+            default_value = "mongodb://localhost:27017/?replicaSet=rs0&directConnection=true"
+        )]
         source: String,
 
         /// Target MongoDB connection URI
-        #[arg(short, long, default_value = "mongodb://localhost:27018/?directConnection=true")]
+        #[arg(
+            short,
+            long,
+            default_value = "mongodb://localhost:27018/?directConnection=true"
+        )]
         target: String,
 
         /// Database name
@@ -127,14 +151,14 @@ enum Commands {
         #[arg(short, long, default_value = "benchmark")]
         collection: String,
 
-        /// Optional checkpoint file containing expected source Merkle root
+        /// Optional checkpoint WAL directory or legacy JSON file with expected source Merkle root
         #[arg(long)]
         checkpoint_file: Option<PathBuf>,
     },
 
     /// Inspect existing checkpoint and display resumption state
     Resume {
-        /// Checkpoint file path
+        /// Checkpoint WAL directory or legacy JSON file
         #[arg(short, long)]
         checkpoint_file: PathBuf,
     },
@@ -197,8 +221,17 @@ async fn main() -> Result<()> {
             db,
             collection,
             max_events,
+            state_dir,
         } => {
-            handle_stream(&source, target.as_deref(), &db, &collection, max_events).await?;
+            handle_stream(
+                &source,
+                target.as_deref(),
+                &db,
+                &collection,
+                max_events,
+                state_dir,
+            )
+            .await?;
         }
         Commands::Verify {
             source,
@@ -207,7 +240,14 @@ async fn main() -> Result<()> {
             collection,
             checkpoint_file,
         } => {
-            handle_verify(&source, &target, &db, &collection, checkpoint_file.as_deref()).await?;
+            handle_verify(
+                &source,
+                &target,
+                &db,
+                &collection,
+                checkpoint_file.as_deref(),
+            )
+            .await?;
         }
         Commands::Resume { checkpoint_file } => {
             handle_resume_info(&checkpoint_file).await?;
@@ -234,7 +274,10 @@ async fn handle_plan(
         "Total Data Size:    {} MB",
         plan.total_size_bytes / (1024 * 1024)
     );
-    println!("Chunk Size Target:  {} MB", plan.chunk_size_bytes / (1024 * 1024));
+    println!(
+        "Chunk Size Target:  {} MB",
+        plan.chunk_size_bytes / (1024 * 1024)
+    );
     println!("Generated Chunks:   {}", plan.chunks.len());
 
     if let Some(wt) = &plan.wt_stats {
@@ -248,8 +291,16 @@ async fn handle_plan(
 
     println!("\n--- Chunk Partitions ---");
     for (i, c) in plan.chunks.iter().enumerate() {
-        let lower = c.lower_bound.as_ref().map(|b| b.to_string()).unwrap_or_else(|| "-inf".to_string());
-        let upper = c.upper_bound.as_ref().map(|b| b.to_string()).unwrap_or_else(|| "+inf".to_string());
+        let lower = c
+            .lower_bound
+            .as_ref()
+            .map(|b| b.to_string())
+            .unwrap_or_else(|| "-inf".to_string());
+        let upper = c
+            .upper_bound
+            .as_ref()
+            .map(|b| b.to_string())
+            .unwrap_or_else(|| "+inf".to_string());
         println!("  [{:>4}] {} => [{} .. {})", i, c.id, lower, upper);
     }
     println!();
@@ -286,7 +337,8 @@ async fn handle_migrate(
     );
 
     let plan = chunk::plan_chunks(&source_client, db, collection, chunk_size_mb).await?;
-    let checkpoint_mgr = CheckpointManager::load_or_create(checkpoint_dir, &plan, snapshot.clone())?;
+    let checkpoint_mgr =
+        CheckpointManager::load_or_create(checkpoint_dir, &plan, snapshot.clone())?;
 
     let coordinator = Coordinator::new(
         source_client.clone(),
@@ -300,6 +352,7 @@ async fn handle_migrate(
         },
     );
 
+    let snapshot = checkpoint_mgr.read_snapshot().await.snapshot;
     let global_merkle_root = coordinator.run_migration(snapshot.clone()).await?;
 
     info!(
@@ -309,12 +362,35 @@ async fn handle_migrate(
 
     if stream_after {
         info!("Beginning seamless CDC oplog catch-up from snapshot cluster time...");
-        coordinator
-            .run_cdc_stream(Some(snapshot.timestamp), None)
-            .await?;
+        let identity = job_identity(source_uri, target_uri, db, collection)?;
+        let state_dir = checkpoint_mgr
+            .path()
+            .with_extension(format!("{identity}.cdc"));
+        coordinator::cdc::run(
+            source_client,
+            target_client,
+            coordinator::cdc::Config {
+                db: db.to_owned(),
+                collection: collection.to_owned(),
+                state_dir,
+                identity,
+                snapshot_time: Some(snapshot.timestamp),
+                max_events: None,
+            },
+        )
+        .await?;
     }
 
     Ok(())
+}
+
+fn job_identity(source: &str, target: Option<&str>, db: &str, collection: &str) -> Result<String> {
+    anyhow::ensure!(
+        Some(source) != target,
+        "source and destination must be separate deployments"
+    );
+    let job = serde_json::to_vec(&(source, target, db, collection))?;
+    Ok(blake3::hash(&job).to_hex().to_string())
 }
 
 async fn handle_stream(
@@ -323,41 +399,29 @@ async fn handle_stream(
     db: &str,
     collection: &str,
     max_events: Option<u64>,
+    state_dir: Option<PathBuf>,
 ) -> Result<()> {
-    let source_client = create_client(source_uri).await?;
-    let target_client = if let Some(t_uri) = target_uri {
-        Some(create_client(t_uri).await?)
-    } else {
-        None
+    let identity = job_identity(source_uri, target_uri, db, collection)?;
+    let state_dir =
+        state_dir.unwrap_or_else(|| Path::new(".checkpoints").join(format!("cdc-{identity}")));
+    let source = create_client(source_uri).await?;
+    let target = match target_uri {
+        Some(uri) => Some(create_client(uri).await?),
+        None => None,
     };
-
-    let snapshot = SnapshotAnchor::acquire(&source_client).await?;
-    let dummy_plan = chunk::ChunkPlan {
-        db: db.to_string(),
-        collection: collection.to_string(),
-        chunks: vec![],
-        total_docs: 0,
-        total_size_bytes: 0,
-        chunk_size_bytes: 0,
-        wt_stats: None,
-    };
-
-    let checkpoint_dir = Path::new(".checkpoints");
-    let checkpoint_mgr = CheckpointManager::load_or_create(checkpoint_dir, &dummy_plan, snapshot)?;
-
-    let coordinator = Coordinator::new(
-        source_client,
-        target_client,
-        checkpoint_mgr,
-        CoordinatorConfig {
-            concurrency: 1,
-            batch_size: 1000,
-            db: db.to_string(),
-            collection: collection.to_string(),
+    coordinator::cdc::run(
+        source,
+        target,
+        coordinator::cdc::Config {
+            db: db.to_owned(),
+            collection: collection.to_owned(),
+            state_dir,
+            identity,
+            snapshot_time: None,
+            max_events,
         },
-    );
-
-    coordinator.run_cdc_stream(None, max_events).await?;
+    )
+    .await?;
     Ok(())
 }
 
@@ -374,8 +438,7 @@ async fn handle_verify(
     let mut checkpoint = None;
     if let Some(cp_path) = checkpoint_file {
         if cp_path.exists() {
-            let data = std::fs::read(cp_path)?;
-            let cp: shard::MigrationCheckpoint = serde_json::from_slice(&data)?;
+            let cp = shard::read_checkpoint(cp_path)?;
             checkpoint = Some(cp);
         }
     }
@@ -401,7 +464,11 @@ async fn handle_verify(
     println!("Target Merkle Root:    {}", report.target_merkle_root);
     println!(
         "Verified:              {}",
-        if report.is_verified { "PASSED" } else { "FAILED" }
+        if report.is_verified {
+            "PASSED"
+        } else {
+            "FAILED"
+        }
     );
 
     if let Some(err) = report.error_details {
@@ -418,17 +485,22 @@ async fn handle_resume_info(checkpoint_file: &Path) -> Result<()> {
         anyhow::bail!("Checkpoint file not found: {}", checkpoint_file.display());
     }
 
-    let data = std::fs::read(checkpoint_file)?;
-    let cp: shard::MigrationCheckpoint = serde_json::from_slice(&data)?;
+    let cp = shard::read_checkpoint(checkpoint_file)?;
 
     println!("\n=== Checkpoint Resume Status ===");
     println!("Migration ID:        {}", cp.id);
     println!("Target:              {}.{}", cp.db, cp.collection);
-    println!("Snapshot Time:       Timestamp({}, {})", cp.snapshot.timestamp.time, cp.snapshot.timestamp.increment);
+    println!(
+        "Snapshot Time:       Timestamp({}, {})",
+        cp.snapshot.timestamp.time, cp.snapshot.timestamp.increment
+    );
     println!("Status:              {:?}", cp.status);
     println!("Total Docs Moved:    {}", cp.total_docs_processed);
     println!("Total Bytes Moved:   {}", cp.total_bytes_processed);
-    println!("Global Merkle Root:  {}", cp.global_merkle_root.as_deref().unwrap_or("In Progress"));
+    println!(
+        "Global Merkle Root:  {}",
+        cp.global_merkle_root.as_deref().unwrap_or("In Progress")
+    );
 
     let mut completed = 0;
     let mut in_progress = 0;

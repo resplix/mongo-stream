@@ -4,9 +4,9 @@
 //! all parallel workers read from an identical point in time (`atClusterTime`),
 //! preventing phantoms, chunk boundary skew, or inconsistent multi-collection state.
 
-use mongodb::bson::{doc, Document, Timestamp};
-use mongodb::options::ReadConcern;
 use mongodb::Client;
+use mongodb::bson::{Document, Timestamp, doc};
+use mongodb::options::ReadConcern;
 use serde::{Deserialize, Serialize};
 use std::fmt;
 use std::time::{SystemTime, UNIX_EPOCH};
@@ -85,7 +85,9 @@ impl SnapshotAnchor {
 
         // If running in a standalone mongod where cluster time is not enabled,
         // use wall time as fallback timestamp (time: now, increment: 1)
-        debug!("Replica set cluster time not found; generating synthetic timestamp from wall clock");
+        debug!(
+            "Replica set cluster time not found; generating synthetic timestamp from wall clock"
+        );
         let now_secs = SystemTime::now()
             .duration_since(UNIX_EPOCH)
             .unwrap_or_default()
@@ -111,7 +113,12 @@ impl SnapshotAnchor {
     }
 
     /// Build a consistent snapshot `find` command document targeting this snapshot anchor.
-    pub fn build_find_command(&self, coll_name: &str, filter: Document, batch_size: i32) -> Document {
+    pub fn build_find_command(
+        &self,
+        coll_name: &str,
+        filter: Document,
+        batch_size: i32,
+    ) -> Document {
         doc! {
             "find": coll_name,
             "filter": filter,

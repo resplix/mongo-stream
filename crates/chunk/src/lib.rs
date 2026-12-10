@@ -6,8 +6,8 @@
 //! can be scanned concurrently under snapshot isolation.
 
 use futures::TryStreamExt;
-use mongodb::bson::{doc, Bson, Document};
 use mongodb::Client;
+use mongodb::bson::{Bson, Document, doc};
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
 use tracing::{debug, info, warn};
@@ -185,14 +185,21 @@ pub async fn fetch_wiredtiger_stats(
                         .map(|v| v as u64);
                     wt.max_page_size_bytes = btree
                         .get_i64("maximum page size at header")
-                        .or_else(|_| btree.get_i32("maximum page size at header").map(|v| v as i64))
+                        .or_else(|_| {
+                            btree
+                                .get_i32("maximum page size at header")
+                                .map(|v| v as i64)
+                        })
                         .ok()
                         .map(|v| v as u64);
                 }
                 if let Ok(bm) = wt_doc.get_document("block-manager") {
                     wt.file_bytes_allocated = bm
                         .get_i64("file bytes allocated for paging")
-                        .or_else(|_| bm.get_i32("file bytes allocated for paging").map(|v| v as i64))
+                        .or_else(|_| {
+                            bm.get_i32("file bytes allocated for paging")
+                                .map(|v| v as i64)
+                        })
                         .ok()
                         .map(|v| v as u64);
                 }
@@ -282,13 +289,7 @@ pub async fn plan_chunks(
         }
 
         // Final chunk extending to +infinity
-        chunks.push(ChunkRange::new(
-            chunk_idx,
-            prev_bound,
-            None,
-            true,
-            false,
-        ));
+        chunks.push(ChunkRange::new(chunk_idx, prev_bound, None, true, false));
     }
 
     info!(
@@ -352,14 +353,12 @@ async fn sample_split_keys(
     let estimated_docs_per_chunk = (chunk_size_mb * 1024 * 1024 / 1024).max(100);
     let num_buckets = ((total_docs / estimated_docs_per_chunk) as usize).clamp(2, 500);
 
-    let pipeline = vec![
-        doc! {
-            "$bucketAuto": {
-                "groupBy": "$_id",
-                "buckets": num_buckets as i32,
-            }
-        },
-    ];
+    let pipeline = vec![doc! {
+        "$bucketAuto": {
+            "groupBy": "$_id",
+            "buckets": num_buckets as i32,
+        }
+    }];
 
     let mut cursor = match coll.aggregate(pipeline).await {
         Ok(c) => c,
@@ -398,7 +397,10 @@ mod tests {
 
         let id1 = Bson::ObjectId(ObjectId::new());
         let chunk_upper = ChunkRange::new(1, None, Some(id1.clone()), true, false);
-        assert_eq!(chunk_upper.to_filter(), doc! { "_id": { "$lt": id1.clone() } });
+        assert_eq!(
+            chunk_upper.to_filter(),
+            doc! { "_id": { "$lt": id1.clone() } }
+        );
 
         let id2 = Bson::ObjectId(ObjectId::new());
         let chunk_bounded = ChunkRange::new(2, Some(id1.clone()), Some(id2.clone()), true, false);
