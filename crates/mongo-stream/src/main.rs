@@ -1,5 +1,7 @@
 //! mongo-stream CLI: High-Performance Verifiable CDC, WiredTiger Slicing & Checkpoint Resumption.
 
+mod backup;
+
 use anyhow::{Context, Result};
 use clap::{Parser, Subcommand};
 use coordinator::{Coordinator, CoordinatorConfig};
@@ -156,6 +158,21 @@ enum Commands {
         checkpoint_file: Option<PathBuf>,
     },
 
+    /// Transfer a completed physical MongoDB snapshot archive with WAL resumption
+    BackupTransfer {
+        /// Immutable archive from a consistent storage snapshot or cleanly stopped MongoDB instance
+        #[arg(long)]
+        source: PathBuf,
+
+        /// Local WAL directory for archive bytes and offsets
+        #[arg(long)]
+        state_dir: PathBuf,
+
+        /// Destination pathname on a filesystem that supports hard links
+        #[arg(long)]
+        output: PathBuf,
+    },
+
     /// Inspect existing checkpoint and display resumption state
     Resume {
         /// Checkpoint WAL directory or legacy JSON file
@@ -248,6 +265,14 @@ async fn main() -> Result<()> {
                 checkpoint_file.as_deref(),
             )
             .await?;
+        }
+        Commands::BackupTransfer {
+            source,
+            state_dir,
+            output,
+        } => {
+            tokio::task::spawn_blocking(move || backup::transfer(&source, &state_dir, &output))
+                .await??;
         }
         Commands::Resume { checkpoint_file } => {
             handle_resume_info(&checkpoint_file).await?;
