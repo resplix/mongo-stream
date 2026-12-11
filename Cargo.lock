@@ -1514,9 +1514,9 @@ checksum = "1e061d1b48cb8d38042de4ae0a7a6401009d6143dc80d2e2d6f31f0bdd6470c7"
 
 [[package]]
 name = "resplix-wal-rs"
-version = "0.1.0"
+version = "0.2.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "296101118727012df15d7c7e2749c59547ef928e395811bd8af7413a67a63f3c"
+checksum = "6685fc439aa5baadf211b6f4a3a03f2c2db9e4416ee49fbbf6f2d47246d45419"
 dependencies = [
  "crc32c",
  "libc",
