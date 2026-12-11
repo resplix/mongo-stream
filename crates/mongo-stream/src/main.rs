@@ -12,6 +12,9 @@ use std::path::{Path, PathBuf};
 use tracing::{Level, error, info};
 use tracing_subscriber::FmtSubscriber;
 
+#[cfg(feature = "relay-chaos")]
+mod relay_chaos;
+
 #[derive(Parser, Debug)]
 #[command(name = "mongo-stream")]
 #[command(
@@ -314,7 +317,11 @@ async fn main() -> Result<()> {
                     ..defaults
                 };
                 let result = tokio::task::spawn_blocking(move || {
-                    let mut sink = resplix_backup_relay::RestoreFile::open(&output)?;
+                    let sink = resplix_backup_relay::RestoreFile::open(&output)?;
+                    #[cfg(feature = "relay-chaos")]
+                    let mut sink = relay_chaos::CrashSink(sink);
+                    #[cfg(not(feature = "relay-chaos"))]
+                    let mut sink = sink;
                     resplix_backup_relay::relay_backup(
                         &source,
                         &state_dir,
@@ -441,12 +448,13 @@ async fn handle_migrate(
         "Snapshot migration phase finished successfully"
     );
 
+    drop(coordinator);
     if stream_after {
         info!("Beginning seamless CDC oplog catch-up from snapshot cluster time...");
         let state_dir = checkpoint_mgr
             .path()
             .with_extension(format!("{identity}.cdc"));
-        run_cdc(
+        run_cli_cdc(
             source_client,
             target_client,
             CdcConfig {
@@ -489,7 +497,7 @@ async fn handle_stream(
         Some(uri) => Some(create_client(uri).await?),
         None => None,
     };
-    run_cdc(
+    run_cli_cdc(
         source,
         target,
         CdcConfig {
@@ -503,6 +511,17 @@ async fn handle_stream(
     )
     .await?;
     Ok(())
+}
+
+async fn run_cli_cdc(source: Client, target: Option<Client>, config: CdcConfig) -> Result<()> {
+    let result = run_cdc(source.clone(), target.clone(), config).await;
+    // The stream and session handles have dropped. Drain their asynchronous
+    // cleanup before the CLI runtime starts shutting down.
+    source.shutdown().await;
+    if let Some(target) = target {
+        target.shutdown().await;
+    }
+    result.map(|_| ())
 }
 
 async fn handle_verify(
