@@ -1,7 +1,7 @@
 //! mongo-stream CLI: High-Performance Verifiable CDC, WiredTiger Slicing & Checkpoint Resumption.
 
 use anyhow::{Context, Result};
-use clap::{Parser, Subcommand};
+use clap::{Parser, Subcommand, ValueEnum};
 use mongo_stream_core::{
     CdcConfig, CheckpointManager, ChunkStatus, Coordinator, CoordinatorConfig, MigrationVerifier,
     SnapshotAnchor, plan_chunks, read_checkpoint, run_cdc, transfer_backup,
@@ -169,6 +169,21 @@ enum Commands {
         /// Destination pathname on a filesystem that supports hard links
         #[arg(long)]
         output: PathBuf,
+        /// Archive keeps the full transfer journal. Relay bounds both spools.
+        #[arg(long, value_enum, default_value = "archive")]
+        mode: BackupTransferMode,
+        /// State directory for the destination spool in relay mode
+        #[arg(long, required_if_eq("mode", "relay"))]
+        destination_state_dir: Option<PathBuf>,
+        /// Encoded byte limit for the source-side WAL spool
+        #[arg(long, requires = "destination_state_dir")]
+        relay_max_bytes: Option<u64>,
+        /// Encoded byte limit for the destination spool
+        #[arg(long, requires = "destination_state_dir")]
+        destination_max_bytes: Option<u64>,
+        /// Minimum free filesystem space to reserve at each spool
+        #[arg(long, requires = "destination_state_dir")]
+        minimum_free_bytes: Option<u64>,
     },
 
     /// Inspect existing checkpoint and display resumption state
@@ -177,6 +192,12 @@ enum Commands {
         #[arg(short, long)]
         checkpoint_file: PathBuf,
     },
+}
+
+#[derive(Clone, Copy, Debug, ValueEnum)]
+enum BackupTransferMode {
+    Archive,
+    Relay,
 }
 
 #[tokio::main]
@@ -268,10 +289,44 @@ async fn main() -> Result<()> {
             source,
             state_dir,
             output,
-        } => {
-            tokio::task::spawn_blocking(move || transfer_backup(&source, &state_dir, &output))
+            mode,
+            destination_state_dir,
+            relay_max_bytes,
+            destination_max_bytes,
+            minimum_free_bytes,
+        } => match mode {
+            BackupTransferMode::Archive => {
+                anyhow::ensure!(
+                    destination_state_dir.is_none(),
+                    "--destination-state-dir is available in relay mode"
+                );
+                tokio::task::spawn_blocking(move || transfer_backup(&source, &state_dir, &output))
+                    .await??;
+            }
+            BackupTransferMode::Relay => {
+                let destination =
+                    destination_state_dir.context("relay mode requires --destination-state-dir")?;
+                let defaults = resplix_backup_relay::Config::default();
+                let config = resplix_backup_relay::Config {
+                    relay_bytes: relay_max_bytes.unwrap_or(defaults.relay_bytes),
+                    destination_bytes: destination_max_bytes.unwrap_or(defaults.destination_bytes),
+                    minimum_free_bytes: minimum_free_bytes.unwrap_or(defaults.minimum_free_bytes),
+                    ..defaults
+                };
+                let result = tokio::task::spawn_blocking(move || {
+                    let mut sink = resplix_backup_relay::RestoreFile::open(&output)?;
+                    resplix_backup_relay::relay_backup(
+                        &source,
+                        &state_dir,
+                        &destination,
+                        config,
+                        &mut sink,
+                    )
+                })
                 .await??;
-        }
+                info!(bytes = result.bytes, "Relay restore file verified");
+            }
+        },
         Commands::Resume { checkpoint_file } => {
             handle_resume_info(&checkpoint_file).await?;
         }
