@@ -1,4 +1,4 @@
-.PHONY: all build check test db-start db-stop db-reset migrate verify stream plan backup-transfer durability-e2e e2e
+.PHONY: all build check test db-start db-stop db-reset migrate verify stream plan backup-transfer backup-relay durability-e2e e2e
 
 all: check build
 
@@ -57,6 +57,11 @@ e2e: build
 backup-transfer:
 	cargo run --locked --bin mongo-stream -- backup-transfer \
 		--source "$(SOURCE)" --state-dir "$(STATE_DIR)" --output "$(OUTPUT)"
+
+backup-relay:
+	cargo run --locked --bin mongo-stream -- backup-transfer --mode relay \
+		--source "$(SOURCE)" --state-dir "$(STATE_DIR)" \
+		--destination-state-dir "$(DESTINATION_STATE_DIR)" --output "$(OUTPUT)"
 
 durability-e2e:
 	cargo build --locked
