@@ -109,10 +109,14 @@ pub fn transfer(source: &Path, state_dir: &Path, output: &Path) -> Result<()> {
         ensure!(metadata.is_file(), "backup staging path is occupied");
         fs::remove_file(&stage)?;
     }
-    let mut staged = OpenOptions::new()
-        .create_new(true)
-        .write(true)
-        .open(&stage)?;
+    let mut options = OpenOptions::new();
+    options.create_new(true).write(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        options.mode(0o600);
+    }
+    let mut staged = options.open(&stage)?;
     let mut digest = blake3::Hasher::new();
     let mut offset = 0;
     for entry in journal.replay().skip(1) {
