@@ -64,5 +64,5 @@ backup-relay:
 		--destination-state-dir "$(DESTINATION_STATE_DIR)" --output "$(OUTPUT)"
 
 durability-e2e:
-	cargo build --locked
+	cargo build --locked --features relay-chaos
 	bash test/test-durability.sh
