@@ -390,11 +390,7 @@ impl CheckpointManager {
         .await
     }
 
-    pub(crate) async fn mark_chunk_failed(
-        &self,
-        id: &str,
-        error: String,
-    ) -> Result<(), CheckpointError> {
+    pub async fn mark_chunk_failed(&self, id: &str, error: String) -> Result<(), CheckpointError> {
         self.update_chunk(id, move |chunk| {
             chunk.status = ChunkStatus::Failed { error }
         })
