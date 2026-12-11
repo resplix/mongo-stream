@@ -1,0 +1,72 @@
+name: Release
+
+on:
+  push:
+    tags:
+      - "v*.*.*"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  verify:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: rustfmt
+
+      - uses: Swatinem/rust-cache@v2
+
+      - name: Verify release tag
+        if: github.ref_type == 'tag'
+        run: |
+          cargo metadata --locked --no-deps --format-version 1 | python3 -c '
+          import json, os, sys
+          version = os.environ["GITHUB_REF_NAME"].removeprefix("v")
+          versions = {pkg["name"]: pkg["version"] for pkg in json.load(sys.stdin)["packages"]}
+          expected = dict.fromkeys(("mongo-stream-core", "mongo-stream"), version)
+          if versions != expected:
+              sys.exit(f"Tag v{version} does not match workspace packages: {versions}")
+          '
+
+      - run: cargo fmt --all --check
+      - run: cargo test --workspace --locked
+      - run: cargo package --workspace --locked
+
+  publish:
+    needs: verify
+    if: github.event_name == 'push' && github.ref_type == 'tag'
+    runs-on: ubuntu-latest
+    environment: crates-io
+    concurrency:
+      group: crates-io-${{ github.ref_name }}
+      cancel-in-progress: false
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: dtolnay/rust-toolchain@stable
+
+      - uses: Swatinem/rust-cache@v2
+
+      - name: Publish core followed by CLI
+        env:
+          CARGO_REGISTRY_TOKEN: ${{ secrets.CARGO_REGISTRY_TOKEN }}
+        run: |
+          version="${GITHUB_REF_NAME#v}"
+          for package in mongo-stream-core mongo-stream; do
+            status=$(curl --silent --show-error --retry 3 --max-time 30 \
+              --output /dev/null --write-out '%{http_code}' \
+              "https://crates.io/api/v1/crates/$package/$version")
+            case "$status" in
+              200) echo "$package@$version already published" ;;
+              404) cargo publish --locked --package "$package" ;;
+              *) echo "Could not verify $package@$version (HTTP $status)" >&2; exit 1 ;;
+            esac
+          done

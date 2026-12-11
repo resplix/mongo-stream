@@ -3,10 +3,10 @@
 //! Manages parallel chunk migration, monitors throughput, handles worker failures,
 //! and coordinates snapshot completion with downstream CDC oplog catch-up.
 
-use migrate::{ChunkMigrator, MerkleTree, MigrateError};
+use crate::migrate::{ChunkMigrator, MerkleTree, MigrateError};
+use crate::shard::CheckpointManager;
+use crate::snapshot::SnapshotAnchor;
 use mongodb::Client;
-use shard::CheckpointManager;
-use snapshot::SnapshotAnchor;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Instant;
@@ -19,9 +19,9 @@ pub enum CoordinatorError {
     #[error("Migration error: {0}")]
     Migrate(#[from] MigrateError),
     #[error("Checkpoint error: {0}")]
-    Checkpoint(#[from] shard::CheckpointError),
+    Checkpoint(#[from] crate::shard::CheckpointError),
     #[error("Oplog error: {0}")]
-    Oplog(#[from] oplog::OplogError),
+    Oplog(#[from] crate::oplog::OplogError),
     #[error("Worker task panicked or failed: {0}")]
     Task(String),
 }
@@ -142,7 +142,7 @@ impl Coordinator {
 
         let mut all_chunk_roots = Vec::new();
         for c in &all_chunks {
-            if let shard::ChunkStatus::Completed { merkle_root } = &c.status {
+            if let crate::shard::ChunkStatus::Completed { merkle_root } = &c.status {
                 all_chunk_roots.push(merkle_root.clone());
             }
         }

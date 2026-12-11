@@ -4,8 +4,8 @@ use std::{
     path::Path,
 };
 
+use crate::state::Journal;
 use anyhow::{Context, Result, ensure};
-use mongo_stream_state::Journal;
 use mongodb::bson::{Binary, spec::BinarySubtype};
 use serde::{Deserialize, Serialize};
 

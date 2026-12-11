@@ -4,11 +4,11 @@
 //! Checkpoint records are committed to a durable BSON journal.
 //! Completed chunks are skipped and interrupted chunks restart to rebuild their Merkle roots.
 
-use chunk::{ChunkPlan, ChunkRange};
-use mongo_stream_state::Journal;
+use crate::chunk::{ChunkPlan, ChunkRange};
+use crate::snapshot::SnapshotAnchor;
+use crate::state::Journal;
 use mongodb::bson::Bson;
 use serde::{Deserialize, Serialize};
-use snapshot::SnapshotAnchor;
 use std::collections::HashMap;
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -314,7 +314,7 @@ impl CheckpointManager {
         self.inner.lock().await.0.clone()
     }
 
-    pub async fn get_resumption_worklist(&self) -> Vec<(ChunkRange, Option<Bson>)> {
+    pub(crate) async fn get_resumption_worklist(&self) -> Vec<(ChunkRange, Option<Bson>)> {
         let guard = self.inner.lock().await;
         let mut work: Vec<_> = guard
             .0
@@ -362,7 +362,7 @@ impl CheckpointManager {
         .await
     }
 
-    pub async fn update_chunk_progress(
+    pub(crate) async fn update_chunk_progress(
         &self,
         id: &str,
         last_id: Option<Bson>,
@@ -379,7 +379,7 @@ impl CheckpointManager {
         .await
     }
 
-    pub async fn mark_chunk_completed(
+    pub(crate) async fn mark_chunk_completed(
         &self,
         id: &str,
         merkle_root: String,
@@ -390,14 +390,18 @@ impl CheckpointManager {
         .await
     }
 
-    pub async fn mark_chunk_failed(&self, id: &str, error: String) -> Result<(), CheckpointError> {
+    pub(crate) async fn mark_chunk_failed(
+        &self,
+        id: &str,
+        error: String,
+    ) -> Result<(), CheckpointError> {
         self.update_chunk(id, move |chunk| {
             chunk.status = ChunkStatus::Failed { error }
         })
         .await
     }
 
-    pub async fn set_global_merkle_root(&self, root: String) -> Result<(), CheckpointError> {
+    pub(crate) async fn set_global_merkle_root(&self, root: String) -> Result<(), CheckpointError> {
         self.update(move |_| Ok(Record::Root(root))).await
     }
 }
@@ -412,7 +416,7 @@ fn now_secs() -> u64 {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use chunk::ChunkRange;
+    use crate::chunk::ChunkRange;
     use mongodb::bson::Timestamp;
 
     #[tokio::test]

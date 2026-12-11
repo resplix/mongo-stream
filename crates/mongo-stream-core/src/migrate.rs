@@ -5,15 +5,15 @@
 //! into a BLAKE3 Merkle tree, yielding cryptographic batch proofs. Intra-chunk
 //! checkpoints persist progress and Merkle roots so completed chunks survive a restart.
 
-use chunk::ChunkRange;
+use crate::chunk::ChunkRange;
+use crate::shard::CheckpointManager;
+use crate::snapshot::SnapshotAnchor;
 use futures::StreamExt;
 use mongodb::Client;
 use mongodb::bson::{Bson, Document, doc};
 use mongodb::error::ErrorKind;
 use mongodb::options::{FindOptions, InsertManyOptions, ReadConcern, WriteConcern};
 use serde::{Deserialize, Serialize};
-use shard::CheckpointManager;
-use snapshot::SnapshotAnchor;
 use thiserror::Error;
 use tracing::info;
 
@@ -22,7 +22,7 @@ pub enum MigrateError {
     #[error("MongoDB driver error: {0}")]
     Mongo(#[from] mongodb::error::Error),
     #[error("Checkpoint error: {0}")]
-    Checkpoint(#[from] shard::CheckpointError),
+    Checkpoint(#[from] crate::shard::CheckpointError),
     #[error("Verification failed: {0}")]
     VerificationFailed(String),
 }
@@ -367,7 +367,7 @@ impl MigrationVerifier {
     /// Verify target collection document counts and Merkle root against source checkpoint.
     pub async fn verify(
         &self,
-        checkpoint: Option<&shard::MigrationCheckpoint>,
+        checkpoint: Option<&crate::shard::MigrationCheckpoint>,
     ) -> Result<VerificationReport, MigrateError> {
         let source_coll = self
             .source_client
@@ -412,7 +412,7 @@ impl MigrationVerifier {
                 let chunk_root = chunk_tree.root_hex();
                 target_chunk_roots.push(chunk_root.clone());
 
-                if let shard::ChunkStatus::Completed { merkle_root } = &c.status {
+                if let crate::shard::ChunkStatus::Completed { merkle_root } = &c.status {
                     if *merkle_root != chunk_root {
                         chunk_errors.push(format!(
                             "Chunk {} Merkle root mismatch! Source: {}, Target: {}",

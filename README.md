@@ -63,6 +63,13 @@ mongo-stream verify --source "$SOURCE_URI" --target "$TARGET_URI" \
 
 Add `--stream-after` to `migrate` to start CDC from the saved collection snapshot timestamp. The destination should be dedicated to the migration and live stream. The standalone `stream` command creates its own job and starts with changes after its first recorded source timestamp.
 
+## Packages
+
+- `mongo-stream-core` exposes the backup transfer, snapshot migration, and CDC library.
+- `mongo-stream` provides the CLI. Install it with `cargo install --locked mongo-stream` after a registry release.
+
+Both packages use the same version. A matching `vX.Y.Z` tag runs the release workflow, which publishes the core before the CLI.
+
 ## Build and test
 
 ```bash

@@ -1,15 +1,13 @@
 //! mongo-stream CLI: High-Performance Verifiable CDC, WiredTiger Slicing & Checkpoint Resumption.
 
-mod backup;
-
 use anyhow::{Context, Result};
 use clap::{Parser, Subcommand};
-use coordinator::{Coordinator, CoordinatorConfig};
-use migrate::MigrationVerifier;
+use mongo_stream_core::{
+    CdcConfig, CheckpointManager, ChunkStatus, Coordinator, CoordinatorConfig, MigrationVerifier,
+    SnapshotAnchor, plan_chunks, read_checkpoint, run_cdc, transfer_backup,
+};
 use mongodb::Client;
 use mongodb::options::ClientOptions;
-use shard::CheckpointManager;
-use snapshot::SnapshotAnchor;
 use std::path::{Path, PathBuf};
 use tracing::{Level, error, info};
 use tracing_subscriber::FmtSubscriber;
@@ -271,7 +269,7 @@ async fn main() -> Result<()> {
             state_dir,
             output,
         } => {
-            tokio::task::spawn_blocking(move || backup::transfer(&source, &state_dir, &output))
+            tokio::task::spawn_blocking(move || transfer_backup(&source, &state_dir, &output))
                 .await??;
         }
         Commands::Resume { checkpoint_file } => {
@@ -289,7 +287,7 @@ async fn handle_plan(
     chunk_size_mb: u64,
 ) -> Result<()> {
     let client = create_client(source_uri).await?;
-    let plan = chunk::plan_chunks(&client, db, collection, chunk_size_mb).await?;
+    let plan = plan_chunks(&client, db, collection, chunk_size_mb).await?;
 
     println!("\n=== WiredTiger Slicing & Partition Plan ===");
     println!("Database:           {}", plan.db);
@@ -359,7 +357,7 @@ async fn handle_migrate(
     let checkpoint_mgr = match CheckpointManager::open_existing(checkpoint_dir, db, collection)? {
         Some(checkpoint) => checkpoint,
         None => {
-            let plan = chunk::plan_chunks(&source_client, db, collection, chunk_size_mb).await?;
+            let plan = plan_chunks(&source_client, db, collection, chunk_size_mb).await?;
             let snapshot = SnapshotAnchor::acquire(&source_client)
                 .await
                 .context("Failed to acquire cluster snapshot anchor")?;
@@ -393,10 +391,10 @@ async fn handle_migrate(
         let state_dir = checkpoint_mgr
             .path()
             .with_extension(format!("{identity}.cdc"));
-        coordinator::cdc::run(
+        run_cdc(
             source_client,
             target_client,
-            coordinator::cdc::Config {
+            CdcConfig {
                 db: db.to_owned(),
                 collection: collection.to_owned(),
                 state_dir,
@@ -436,10 +434,10 @@ async fn handle_stream(
         Some(uri) => Some(create_client(uri).await?),
         None => None,
     };
-    coordinator::cdc::run(
+    run_cdc(
         source,
         target,
-        coordinator::cdc::Config {
+        CdcConfig {
             db: db.to_owned(),
             collection: collection.to_owned(),
             state_dir,
@@ -465,7 +463,7 @@ async fn handle_verify(
     let mut checkpoint = None;
     if let Some(cp_path) = checkpoint_file {
         if cp_path.exists() {
-            let cp = shard::read_checkpoint(cp_path)?;
+            let cp = read_checkpoint(cp_path)?;
             checkpoint = Some(cp);
         }
     }
@@ -512,7 +510,7 @@ async fn handle_resume_info(checkpoint_file: &Path) -> Result<()> {
         anyhow::bail!("Checkpoint file not found: {}", checkpoint_file.display());
     }
 
-    let cp = shard::read_checkpoint(checkpoint_file)?;
+    let cp = read_checkpoint(checkpoint_file)?;
 
     println!("\n=== Checkpoint Resume Status ===");
     println!("Migration ID:        {}", cp.id);
@@ -535,10 +533,10 @@ async fn handle_resume_info(checkpoint_file: &Path) -> Result<()> {
 
     for chunk in cp.chunks.values() {
         match chunk.status {
-            shard::ChunkStatus::Completed { .. } => completed += 1,
-            shard::ChunkStatus::InProgress { .. } => in_progress += 1,
-            shard::ChunkStatus::Pending => pending += 1,
-            shard::ChunkStatus::Failed { .. } => pending += 1,
+            ChunkStatus::Completed { .. } => completed += 1,
+            ChunkStatus::InProgress { .. } => in_progress += 1,
+            ChunkStatus::Pending => pending += 1,
+            ChunkStatus::Failed { .. } => pending += 1,
         }
     }
 

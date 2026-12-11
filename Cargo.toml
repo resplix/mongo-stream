@@ -1,10 +1,12 @@
 [workspace]
 resolver = "2"
-members = ["crates/*"]
+members = ["crates/mongo-stream-core", "crates/mongo-stream"]
 
 [workspace.package]
 edition = "2024"
-license = "MIT"
+license = "Apache-2.0"
+repository = "https://github.com/resplix/mongo-stream"
+readme = "README.md"
 
 [workspace.dependencies]
 mongodb = "3"

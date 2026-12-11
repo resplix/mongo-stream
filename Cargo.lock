@@ -212,20 +212,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "chunk"
-version = "0.1.0"
-dependencies = [
- "anyhow",
- "futures",
- "mongodb",
- "serde",
- "serde_json",
- "thiserror 1.0.69",
- "tokio",
- "tracing",
-]
-
-[[package]]
 name = "clap"
 version = "4.6.7"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -326,26 +312,6 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "633458d4ef8c78b72454de2d54fd6ab2e60f9e02be22f3c6104cdc8a4e0fceb9"
 dependencies = [
  "unicode-segmentation",
-]
-
-[[package]]
-name = "coordinator"
-version = "0.1.0"
-dependencies = [
- "anyhow",
- "chunk",
- "futures",
- "migrate",
- "mongo-stream-state",
- "mongodb",
- "oplog",
- "serde",
- "serde_json",
- "shard",
- "snapshot",
- "thiserror 1.0.69",
- "tokio",
- "tracing",
 ]
 
 [[package]]
@@ -1165,26 +1131,6 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "cf8baf1c55e62ffcace7a9f06f4bd9cd3f0c4beb022d3b367256b91b87513d98"
 
 [[package]]
-name = "migrate"
-version = "0.1.0"
-dependencies = [
- "anyhow",
- "blake3",
- "chunk",
- "futures",
- "hex",
- "mongodb",
- "oplog",
- "serde",
- "serde_json",
- "shard",
- "snapshot",
- "thiserror 1.0.69",
- "tokio",
- "tracing",
-]
-
-[[package]]
 name = "mio"
 version = "1.2.4"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -1218,33 +1164,31 @@ version = "0.1.0"
 dependencies = [
  "anyhow",
  "blake3",
- "chunk",
  "clap",
- "coordinator",
- "futures",
- "migrate",
- "mongo-stream-state",
+ "mongo-stream-core",
  "mongodb",
- "oplog",
- "serde",
  "serde_json",
- "shard",
- "snapshot",
- "tempfile",
- "thiserror 1.0.69",
  "tokio",
  "tracing",
  "tracing-subscriber",
 ]
 
 [[package]]
-name = "mongo-stream-state"
+name = "mongo-stream-core"
 version = "0.1.0"
 dependencies = [
  "anyhow",
+ "blake3",
+ "futures",
+ "hex",
  "mongodb",
  "resplix-wal-rs",
  "serde",
+ "serde_json",
+ "tempfile",
+ "thiserror 1.0.69",
+ "tokio",
+ "tracing",
 ]
 
 [[package]]
@@ -1368,21 +1312,6 @@ name = "once_cell_polyfill"
 version = "1.70.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "384b8ab6d37215f3c5301a95a4accb5d64aa607f1fcb26a11b5303878451b4fe"
-
-[[package]]
-name = "oplog"
-version = "0.1.0"
-dependencies = [
- "anyhow",
- "futures",
- "mongodb",
- "serde",
- "serde_json",
- "snapshot",
- "thiserror 1.0.69",
- "tokio",
- "tracing",
-]
 
 [[package]]
 name = "parking_lot"
@@ -1804,24 +1733,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "shard"
-version = "0.1.0"
-dependencies = [
- "anyhow",
- "chunk",
- "mongo-stream-state",
- "mongodb",
- "resplix-wal-rs",
- "serde",
- "serde_json",
- "snapshot",
- "tempfile",
- "thiserror 1.0.69",
- "tokio",
- "tracing",
-]
-
-[[package]]
 name = "sharded-slab"
 version = "0.1.7"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -1873,19 +1784,6 @@ name = "smallvec"
 version = "1.16.4"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "d0d5d4b1981b8bbbb7aed204cae5726d683d5d6ac7e74ec54122ea28f315e7c8"
-
-[[package]]
-name = "snapshot"
-version = "0.1.0"
-dependencies = [
- "anyhow",
- "mongodb",
- "serde",
- "serde_json",
- "thiserror 1.0.69",
- "tokio",
- "tracing",
-]
 
 [[package]]
 name = "socket2"

@@ -90,7 +90,7 @@ impl CdcStreamer {
             .await
     }
 
-    pub async fn open_journal_stream(
+    pub(crate) async fn open_journal_stream(
         &self,
         start_cluster_time: Timestamp,
         resume_after: Option<ResumeToken>,
@@ -294,7 +294,7 @@ impl Stream for OplogTailStream {
     }
 }
 
-pub const RECEIPT_COLLECTION: &str = "_mongo_stream_receipts";
+pub(crate) const RECEIPT_COLLECTION: &str = "_mongo_stream_receipts";
 
 /// Idempotent event applier that replicates mutations to target database.
 pub struct CdcApplier {
@@ -307,7 +307,7 @@ impl CdcApplier {
     }
 
     /// Atomically apply a change and record its source token on the destination.
-    pub async fn apply_with_receipt(
+    pub(crate) async fn apply_with_receipt(
         &self,
         identity: &str,
         event: &CdcEvent,

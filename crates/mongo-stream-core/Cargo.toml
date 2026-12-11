@@ -1,20 +1,23 @@
 [package]
-name = "shard"
+name = "mongo-stream-core"
 version = "0.1.0"
+description = "Resumable physical backup transfer and change-stream replication for MongoDB"
 edition.workspace = true
 license.workspace = true
+repository.workspace = true
+readme.workspace = true
 
 [dependencies]
-chunk = { path = "../chunk" }
-snapshot = { path = "../snapshot" }
+anyhow.workspace = true
+blake3.workspace = true
+futures.workspace = true
+hex.workspace = true
 mongodb.workspace = true
-tokio.workspace = true
 serde.workspace = true
 serde_json.workspace = true
-anyhow.workspace = true
 thiserror.workspace = true
+tokio.workspace = true
 tracing.workspace = true
-mongo-stream-state = { path = "../state" }
 wal_rs.workspace = true
 
 [dev-dependencies]

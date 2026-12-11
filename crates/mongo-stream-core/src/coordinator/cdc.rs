@@ -1,10 +1,10 @@
 use std::path::{Path, PathBuf};
 
+use crate::oplog::{CdcApplier, CdcEvent, CdcOpType, CdcStreamer, RECEIPT_COLLECTION};
+use crate::state::Journal;
 use anyhow::{Context, Result, bail, ensure};
 use futures::StreamExt;
-use mongo_stream_state::Journal;
 use mongodb::{Client, bson::Timestamp};
-use oplog::{CdcApplier, CdcEvent, CdcOpType, CdcStreamer, RECEIPT_COLLECTION};
 use serde::{Deserialize, Serialize};
 use tracing::info;
 
