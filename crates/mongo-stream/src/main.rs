@@ -344,6 +344,11 @@ async fn handle_migrate(
     checkpoint_dir: &Path,
     stream_after: bool,
 ) -> Result<()> {
+    anyhow::ensure!(
+        concurrency > 0 && batch_size > 0,
+        "concurrency and batch size must be positive"
+    );
+    let identity = job_identity(source_uri, target_uri, db, collection)?;
     let source_client = create_client(source_uri).await?;
     let target_client = if let Some(t_uri) = target_uri {
         Some(create_client(t_uri).await?)
@@ -351,19 +356,17 @@ async fn handle_migrate(
         None
     };
 
-    info!("Acquiring global snapshot anchor atClusterTime from source cluster...");
-    let snapshot = SnapshotAnchor::acquire(&source_client)
-        .await
-        .context("Failed to acquire cluster snapshot anchor")?;
-
-    info!(
-        cluster_time = %format!("Timestamp({}, {})", snapshot.timestamp.time, snapshot.timestamp.increment),
-        "Consistent snapshot anchor established"
-    );
-
-    let plan = chunk::plan_chunks(&source_client, db, collection, chunk_size_mb).await?;
-    let checkpoint_mgr =
-        CheckpointManager::load_or_create(checkpoint_dir, &plan, snapshot.clone())?;
+    let checkpoint_mgr = match CheckpointManager::open_existing(checkpoint_dir, db, collection)? {
+        Some(checkpoint) => checkpoint,
+        None => {
+            let plan = chunk::plan_chunks(&source_client, db, collection, chunk_size_mb).await?;
+            let snapshot = SnapshotAnchor::acquire(&source_client)
+                .await
+                .context("Failed to acquire cluster snapshot anchor")?;
+            CheckpointManager::load_or_create(checkpoint_dir, &plan, snapshot)?
+        }
+    };
+    checkpoint_mgr.bind_job(identity.clone()).await?;
 
     let coordinator = Coordinator::new(
         source_client.clone(),
@@ -387,7 +390,6 @@ async fn handle_migrate(
 
     if stream_after {
         info!("Beginning seamless CDC oplog catch-up from snapshot cluster time...");
-        let identity = job_identity(source_uri, target_uri, db, collection)?;
         let state_dir = checkpoint_mgr
             .path()
             .with_extension(format!("{identity}.cdc"));
