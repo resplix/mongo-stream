@@ -94,6 +94,8 @@ make e2e
 make durability-e2e
 ```
 
+The durability campaign uses the `relay-chaos` build feature and Python 3 to inspect checkpoints. It kills the relay after the destination spool commits and after a durable restore write, then resumes and restores MongoDB.
+
 `make e2e` uses the local Docker Compose source and target to test collection slicing, migration, and verification. `make durability-e2e` starts disposable MongoDB 7 instances, checks recovery after a destination apply failure, kills a physical backup transfer, resumes it, and restores the resulting archive.
 
 ## License
