@@ -93,9 +93,15 @@ test ! -e "$work/dest.tar"
 if ! "$bin" "${transfer[@]}" > "$work/recovery.log" 2>&1; then cat "$work/recovery.log"; exit 1; fi
 grep -E 'Transferring backup archive.*offset=[1-9][0-9]*' "$work/recovery.log"
 cmp "$work/source.tar" "$work/dest.tar"
+relay=(backup-transfer --mode relay --source "$work/source.tar"
+  --state-dir "$work/relay" --destination-state-dir "$work/destination"
+  --output "$work/relayed.tar" --relay-max-bytes 2097232 --destination-max-bytes 2097232)
+"$bin" "${relay[@]}"
+"$bin" "${relay[@]}"
+cmp "$work/source.tar" "$work/relayed.tar"
 restored="$(docker create mongo:7.0 mongod --bind_ip_all)"
 containers+=("$restored")
-docker cp - "$restored:/data/db" < "$work/dest.tar"
+docker cp - "$restored:/data/db" < "$work/relayed.tar"
 docker start "$restored" >/dev/null
 ready "$restored" 'if (!db.items.findOne({_id:3,replayed:true}) || db.items.countDocuments() !== 4) quit(1);'
-echo 'Verified snapshot, CDC restart and replay, interrupted archive transfer, and MongoDB restore.'
+echo 'Verified snapshot, CDC restart and replay, interrupted archive transfer, and MongoDB restore from a bounded relay.'
