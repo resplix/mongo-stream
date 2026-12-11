@@ -1,4 +1,4 @@
-.PHONY: all build check test db-start db-stop db-reset migrate verify stream plan e2e
+.PHONY: all build check test db-start db-stop db-reset migrate verify stream plan backup-transfer durability-e2e e2e
 
 all: check build
 
@@ -24,7 +24,7 @@ db-reset:
 migrate:
 	cargo run --bin mongo-stream -- migrate \
 		--source "mongodb://localhost:27017/?replicaSet=rs0&directConnection=true" \
-		--target "mongodb://localhost:27018/?directConnection=true" \
+		--target "mongodb://localhost:27018/?replicaSet=rs1&directConnection=true" \
 		--db test \
 		--collection benchmark \
 		--concurrency 4 \
@@ -33,14 +33,14 @@ migrate:
 verify:
 	cargo run --bin mongo-stream -- verify \
 		--source "mongodb://localhost:27017/?replicaSet=rs0&directConnection=true" \
-		--target "mongodb://localhost:27018/?directConnection=true" \
+		--target "mongodb://localhost:27018/?replicaSet=rs1&directConnection=true" \
 		--db test \
 		--collection benchmark
 
 stream:
 	cargo run --bin mongo-stream -- stream \
 		--source "mongodb://localhost:27017/?replicaSet=rs0&directConnection=true" \
-		--target "mongodb://localhost:27018/?directConnection=true" \
+		--target "mongodb://localhost:27018/?replicaSet=rs1&directConnection=true" \
 		--db test \
 		--collection benchmark
 
@@ -53,3 +53,11 @@ plan:
 
 e2e: build
 	bash test/test-migration.sh
+
+backup-transfer:
+	cargo run --locked --bin mongo-stream -- backup-transfer \
+		--source "$(SOURCE)" --state-dir "$(STATE_DIR)" --output "$(OUTPUT)"
+
+durability-e2e:
+	cargo build --locked
+	bash test/test-durability.sh
