@@ -67,7 +67,9 @@ mongo "$source_id" 'db.items.updateOne({_id:3},{$set:{replayed:true}})'
 if stream 1 > "$work/gap.log" 2>&1; then cat "$work/gap.log"; exit 1; fi
 grep 'update target is missing' "$work/gap.log"
 mongo "$target_id" 'db.items.insertOne({_id:3,present:true})'
-stream 1
+stream 1 > "$work/replay.log" 2>&1
+cat "$work/replay.log"
+if grep -F "panicked at" "$work/stream.log" "$work/gap.log" "$work/replay.log"; then exit 1; fi
 mongo "$target_id" 'if (!db.items.findOne({_id:3,replayed:true}) || db.getCollection("_mongo_stream_receipts").countDocuments() !== 3) quit(1);'
 
 docker stop "$source_id" >/dev/null
@@ -96,6 +98,41 @@ cmp "$work/source.tar" "$work/dest.tar"
 relay=(backup-transfer --mode relay --source "$work/source.tar"
   --state-dir "$work/relay" --destination-state-dir "$work/destination"
   --output "$work/relayed.tar" --relay-max-bytes 2097232 --destination-max-bytes 2097232)
+mkfifo "$work/relay-gate"
+exec {gate}<>"$work/relay-gate"
+for phase in relay_after_receive relay_after_restore_write; do
+  MONGO_STREAM_RELAY_BARRIER="$phase" "$bin" "${relay[@]}" <&"$gate" > "$work/$phase.log" 2>&1 &
+  job=$!
+  for _ in {1..300}; do
+    if grep -qx "barrier=$phase" "$work/$phase.log"; then break; fi
+    if ! kill -0 "$job" 2>/dev/null; then break; fi
+    sleep 0.05
+  done
+  if ! grep -qx "barrier=$phase" "$work/$phase.log"; then cat "$work/$phase.log"; exit 1; fi
+  kill -KILL "$job"
+  status=0
+  wait "$job" 2>/dev/null || status=$?
+  job=
+  [[ "$status" == 137 ]]
+  python3 - "$work" "$phase" <<'PYTHON'
+from pathlib import Path
+import struct
+import sys
+
+work = Path(sys.argv[1])
+phase = sys.argv[2]
+
+def watermark(path):
+    return struct.unpack_from("<Q", path.read_bytes(), 8)[0]
+
+assert watermark(work / "destination/chunks/MANIFEST") >= 1024 * 1024
+assert watermark(work / "destination/RESTORE") == 0
+assert (work / "relayed.tar").stat().st_size == (0 if phase == "relay_after_receive" else 1024 * 1024)
+for spool in ("relay", "destination"):
+    assert sum(path.stat().st_size for path in (work / spool / "chunks").glob("seg-*.wal")) <= 2097232
+PYTHON
+done
+exec {gate}>&-
 "$bin" "${relay[@]}"
 "$bin" "${relay[@]}"
 cmp "$work/source.tar" "$work/relayed.tar"
@@ -104,4 +141,4 @@ containers+=("$restored")
 docker cp - "$restored:/data/db" < "$work/relayed.tar"
 docker start "$restored" >/dev/null
 ready "$restored" 'if (!db.items.findOne({_id:3,replayed:true}) || db.items.countDocuments() !== 4) quit(1);'
-echo 'Verified snapshot, CDC restart and replay, interrupted archive transfer, and MongoDB restore from a bounded relay.'
+echo 'Verified snapshot, CDC restart and replay, interrupted archive transfer, and MongoDB restore after both relay process kills.'
