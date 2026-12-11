@@ -166,7 +166,7 @@ enum Commands {
         #[arg(long)]
         state_dir: PathBuf,
 
-        /// Destination pathname on a filesystem that supports hard links
+        /// Destination file. Archive mode requires hard-link support.
         #[arg(long)]
         output: PathBuf,
         /// Archive keeps the full transfer journal. Relay bounds both spools.
