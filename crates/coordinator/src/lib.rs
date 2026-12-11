@@ -69,7 +69,9 @@ impl Coordinator {
         if total_work_items == 0 {
             info!("All chunks already completed in previous run; nothing to migrate");
             let snap = self.checkpoint_mgr.read_snapshot().await;
-            return Ok(snap.global_merkle_root.unwrap_or_default());
+            if let Some(root) = snap.global_merkle_root {
+                return Ok(root);
+            }
         }
 
         info!(

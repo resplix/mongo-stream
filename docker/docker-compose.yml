@@ -35,11 +35,23 @@ services:
     image: mongo:7.0
     container_name: mongo-target
     restart: unless-stopped
-    command: ["mongod", "--bind_ip_all"]
+    command: ["mongod", "--replSet", "rs1", "--bind_ip_all"]
     ports:
       - "27018:27017"
     healthcheck:
-      test: ["CMD", "mongosh", "--eval", "db.adminCommand('ping')"]
+      test: >
+        mongosh --quiet --eval '
+          try {
+            if (db.hello().isWritablePrimary) quit(0);
+          } catch(e) {}
+          try {
+            rs.initiate({
+              _id: "rs1",
+              members: [{ _id: 0, host: "localhost:27017" }]
+            });
+          } catch(e) {}
+          quit(1);
+        '
       interval: 3s
       timeout: 5s
       retries: 10

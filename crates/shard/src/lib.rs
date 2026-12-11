@@ -2,8 +2,7 @@
 //!
 //! Provides crash-consistent persistence for TB/PB migrations and CDC streams.
 //! Checkpoint records are committed to a durable BSON journal.
-//! Upon crash or restart, completed chunks are skipped and in-progress chunks resume
-//! from their last recorded `_id` boundary without re-reading terabytes of data.
+//! Completed chunks are skipped and interrupted chunks restart to rebuild their Merkle roots.
 
 use chunk::{ChunkPlan, ChunkRange};
 use mongo_stream_state::Journal;
@@ -75,6 +74,8 @@ pub struct MigrationCheckpoint {
     pub total_docs_processed: u64,
     pub total_bytes_processed: u64,
     pub global_merkle_root: Option<String>,
+    #[serde(default)]
+    job_identity: Option<String>,
 }
 
 #[derive(Debug, Serialize, Deserialize)]
@@ -82,6 +83,7 @@ enum Record {
     Initial(MigrationCheckpoint),
     Chunk(ChunkCheckpoint),
     Root(String),
+    Bind(String),
     ResetPending,
 }
 
@@ -105,6 +107,7 @@ fn apply(state: &mut MigrationCheckpoint, record: Record) {
             }
         }
         Record::Root(root) => state.global_merkle_root = Some(root),
+        Record::Bind(identity) => state.job_identity = Some(identity),
         Record::ResetPending => {
             for chunk in state.chunks.values_mut() {
                 if !matches!(chunk.status, ChunkStatus::Completed { .. }) {
@@ -172,7 +175,30 @@ impl CheckpointManager {
         plan: &ChunkPlan,
         snapshot: SnapshotAnchor,
     ) -> Result<Self, CheckpointError> {
-        let name = format!("{}_{}_checkpoint", plan.db, plan.collection);
+        Self::load(
+            checkpoint_dir,
+            &plan.db,
+            &plan.collection,
+            Some((plan, snapshot)),
+        )?
+        .ok_or_else(|| CheckpointError::Corrupted("could not initialize checkpoint".into()))
+    }
+
+    pub fn open_existing(
+        checkpoint_dir: &Path,
+        db: &str,
+        collection: &str,
+    ) -> Result<Option<Self>, CheckpointError> {
+        Self::load(checkpoint_dir, db, collection, None)
+    }
+
+    fn load(
+        checkpoint_dir: &Path,
+        db: &str,
+        collection: &str,
+        initial: Option<(&ChunkPlan, SnapshotAnchor)>,
+    ) -> Result<Option<Self>, CheckpointError> {
+        let name = format!("{db}_{collection}_checkpoint");
         if name.contains(['/', '\\']) {
             return Err(CheckpointError::Corrupted(
                 "namespace cannot be used as a checkpoint filename".into(),
@@ -180,57 +206,70 @@ impl CheckpointManager {
         }
         let legacy = checkpoint_dir.join(format!("{name}.json"));
         let path = checkpoint_dir.join(format!("{name}.wal"));
+        if initial.is_none() && !path.exists() && !legacy.exists() {
+            return Ok(None);
+        }
         let mut journal = Journal::open(&path)?;
-        let now = now_secs();
+        let validate = |checkpoint: &MigrationCheckpoint| {
+            if checkpoint.db != db || checkpoint.collection != collection {
+                return Err(CheckpointError::Corrupted(
+                    "checkpoint namespace differs".into(),
+                ));
+            }
+            Ok(())
+        };
         let mut checkpoint = match read_records(&journal)? {
             Some(state) => state,
             None => {
-                let state = if legacy.is_file() {
-                    serde_json::from_slice(&fs::read(&legacy)?)?
+                let legacy_state: Option<MigrationCheckpoint> = if legacy.is_file() {
+                    let state = serde_json::from_slice(&fs::read(&legacy)?)?;
+                    validate(&state)?;
+                    Some(state)
                 } else {
-                    MigrationCheckpoint {
-                        id: format!("mig_{}_{now}", plan.db),
-                        db: plan.db.clone(),
-                        collection: plan.collection.clone(),
-                        snapshot,
-                        created_at: now,
-                        updated_at: now,
-                        status: MigrationStatus::InProgress,
-                        chunks: plan
-                            .chunks
-                            .iter()
-                            .map(|chunk| {
-                                (
-                                    chunk.id.clone(),
-                                    ChunkCheckpoint {
-                                        chunk: chunk.clone(),
-                                        status: ChunkStatus::Pending,
-                                        docs_processed: 0,
-                                        bytes_processed: 0,
-                                        updated_at: now,
-                                    },
-                                )
-                            })
-                            .collect(),
-                        total_docs_processed: 0,
-                        total_bytes_processed: 0,
-                        global_merkle_root: None,
-                    }
+                    None
                 };
-                if state.db != plan.db || state.collection != plan.collection {
-                    return Err(CheckpointError::Corrupted(
-                        "checkpoint namespace differs".into(),
-                    ));
-                }
+                let state = match (legacy_state, initial) {
+                    // Old standalone stream runs wrote a zero-chunk JSON checkpoint.
+                    (Some(state), _) if !state.chunks.is_empty() => state,
+                    (_, Some((plan, snapshot))) => {
+                        let now = now_secs();
+                        MigrationCheckpoint {
+                            id: format!("mig_{db}_{now}"),
+                            db: db.to_owned(),
+                            collection: collection.to_owned(),
+                            snapshot,
+                            created_at: now,
+                            updated_at: now,
+                            status: MigrationStatus::InProgress,
+                            chunks: plan
+                                .chunks
+                                .iter()
+                                .map(|chunk| {
+                                    (
+                                        chunk.id.clone(),
+                                        ChunkCheckpoint {
+                                            chunk: chunk.clone(),
+                                            status: ChunkStatus::Pending,
+                                            docs_processed: 0,
+                                            bytes_processed: 0,
+                                            updated_at: now,
+                                        },
+                                    )
+                                })
+                                .collect(),
+                            total_docs_processed: 0,
+                            total_bytes_processed: 0,
+                            global_merkle_root: None,
+                            job_identity: None,
+                        }
+                    }
+                    _ => return Ok(None),
+                };
                 journal.append(&Record::Initial(state.clone()))?;
                 state
             }
         };
-        if checkpoint.db != plan.db || checkpoint.collection != plan.collection {
-            return Err(CheckpointError::Corrupted(
-                "checkpoint namespace differs".into(),
-            ));
-        }
+        validate(&checkpoint)?;
         if checkpoint.chunks.values().any(|chunk| {
             !matches!(
                 chunk.status,
@@ -240,10 +279,31 @@ impl CheckpointManager {
             journal.append(&Record::ResetPending)?;
             apply(&mut checkpoint, Record::ResetPending);
         }
-        Ok(Self {
+        Ok(Some(Self {
             path,
             inner: Arc::new(Mutex::new((checkpoint, journal))),
+        }))
+    }
+
+    pub async fn bind_job(&self, identity: String) -> Result<(), CheckpointError> {
+        let inner = self.inner.clone();
+        tokio::task::spawn_blocking(move || {
+            let mut guard = inner.blocking_lock();
+            if let Some(saved) = &guard.0.job_identity {
+                if *saved != identity {
+                    return Err(CheckpointError::Corrupted(
+                        "migration journal belongs to a different source or destination".into(),
+                    ));
+                }
+                return Ok(());
+            }
+            let record = Record::Bind(identity);
+            guard.1.append(&record)?;
+            apply(&mut guard.0, record);
+            Ok(())
         })
+        .await
+        .map_err(anyhow::Error::from)?
     }
 
     pub fn path(&self) -> &Path {

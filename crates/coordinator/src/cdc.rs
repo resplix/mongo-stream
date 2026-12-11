@@ -97,12 +97,24 @@ async fn append(mut journal: Journal<Record>, record: Record) -> Result<(Journal
 async fn acknowledge(
     journal: Journal<Record>,
     target: Option<&CdcApplier>,
-    identity: &str,
+    config: &Config,
     sequence: u64,
     event: &CdcEvent,
 ) -> Result<Journal<Record>> {
     if let Some(target) = target {
-        target.apply_with_receipt(identity, event).await?;
+        ensure!(
+            matches!(
+                event.op_type,
+                CdcOpType::Insert | CdcOpType::Replace | CdcOpType::Update | CdcOpType::Delete
+            ),
+            "unsupported change-stream operation {:?}",
+            event.op_type
+        );
+        ensure!(
+            event.db == config.db && event.collection == config.collection,
+            "source event changed namespace"
+        );
+        target.apply_with_receipt(&config.identity, event).await?;
     }
     let (journal, _) = append(journal, Record::Applied { sequence }).await?;
     info!(sequence, operation = ?event.op_type, "CDC checkpoint persisted");
@@ -161,7 +173,7 @@ pub async fn run(source: Client, target: Option<Client>, config: Config) -> Resu
     let target = target.map(CdcApplier::new);
     let mut count = 0;
     if let Some((sequence, event)) = recovered.pending.take() {
-        journal = acknowledge(journal, target.as_ref(), &config.identity, sequence, &event).await?;
+        journal = acknowledge(journal, target.as_ref(), &config, sequence, &event).await?;
         count += 1;
     }
     if config.max_events == Some(count) {
@@ -177,30 +189,15 @@ pub async fn run(source: Client, target: Option<Client>, config: Config) -> Resu
             .resume_token
             .as_ref()
             .context("source event has no resume token")?;
-        // The snapshot already contains all writes through its inclusive timestamp.
-        if config.snapshot_time.is_some_and(|time| {
-            (event.cluster_time.time, event.cluster_time.increment) <= (time.time, time.increment)
-        }) {
+        // startAtOperationTime is inclusive. The job starts after its saved boundary.
+        if (event.cluster_time.time, event.cluster_time.increment) <= (start.time, start.increment)
+        {
             continue;
-        }
-        if target.is_some() {
-            ensure!(
-                event.db == config.db && event.collection == config.collection,
-                "source event changed namespace"
-            );
-            ensure!(
-                matches!(
-                    event.op_type,
-                    CdcOpType::Insert | CdcOpType::Replace | CdcOpType::Update | CdcOpType::Delete
-                ),
-                "unsupported change-stream operation {:?}",
-                event.op_type
-            );
         }
         let event = Box::new(event);
         let sequence;
         (journal, sequence) = append(journal, Record::Event(event.clone())).await?;
-        journal = acknowledge(journal, target.as_ref(), &config.identity, sequence, &event).await?;
+        journal = acknowledge(journal, target.as_ref(), &config, sequence, &event).await?;
         count += 1;
         if config.max_events == Some(count) {
             return Ok(count);

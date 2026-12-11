@@ -10,14 +10,18 @@ SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 PROJECT_ROOT="$(cd "${SCRIPT_DIR}/.." && pwd)"
 cd "${PROJECT_ROOT}"
 
-BIN="./target/release/mongo-stream"
+BIN="${MONGO_STREAM_BIN:-./target/release/mongo-stream}"
+STATE_DIR="$(mktemp -d)"
+trap 'rm -rf "$STATE_DIR"' EXIT
 SOURCE_URI="mongodb://localhost:27017/?replicaSet=rs0&directConnection=true"
 TARGET_URI="mongodb://localhost:27018/?directConnection=true"
 DB="test"
 COLL="benchmark"
 
 echo "[1/7] Ensuring MongoDB containers and release binary are ready..."
-cargo build --release
+if [[ -z "${MONGO_STREAM_BIN:-}" ]]; then
+  cargo build --release --locked
+fi
 docker compose -f docker/docker-compose.yml up -d --wait
 
 echo "[2/7] Seeding benchmark collection with 5,000 documents..."
@@ -46,15 +50,15 @@ docker exec mongo-source mongosh --quiet --eval "
 "
 
 echo "[3/7] Inspecting WiredTiger internals & chunk partition plan..."
-$BIN plan \
+"$BIN" plan \
   --source "${SOURCE_URI}" \
   --db "${DB}" \
   --collection "${COLL}" \
   --chunk-size-mb 1
 
 echo "[4/7] Testing Snapshot-Consistent Parallel Migration..."
-rm -rf .checkpoints
-$BIN migrate \
+"$BIN" migrate \
+  --checkpoint-dir "$STATE_DIR" \
   --source "${SOURCE_URI}" \
   --target "${TARGET_URI}" \
   --db "${DB}" \
@@ -64,12 +68,12 @@ $BIN migrate \
   --batch-size 500
 
 echo "[5/7] Verifying data integrity and BLAKE3 Merkle root..."
-$BIN verify \
+"$BIN" verify \
   --source "${SOURCE_URI}" \
   --target "${TARGET_URI}" \
   --db "${DB}" \
   --collection "${COLL}" \
-  --checkpoint-file ".checkpoints/${DB}_${COLL}_checkpoint.json"
+  --checkpoint-file "$STATE_DIR/${DB}_${COLL}_checkpoint.wal"
 
 echo "[6/7] Simulating Worker Interruption (SIGKILL mid-migration) & Crash Resumption..."
 RESUME_COLL="resumption_test"
@@ -95,7 +99,8 @@ docker exec mongo-source mongosh --quiet --eval "
 docker exec mongo-target mongosh --quiet --eval "db.getSiblingDB('${DB}').${RESUME_COLL}.drop();"
 
 # Start migration in background and kill mid-transfer to simulate unexpected node crash
-$BIN migrate \
+"$BIN" migrate \
+  --checkpoint-dir "$STATE_DIR" \
   --source "${SOURCE_URI}" \
   --target "${TARGET_URI}" \
   --db "${DB}" \
@@ -105,16 +110,20 @@ $BIN migrate \
   --batch-size 200 &
 MIGRATE_PID=$!
 
-sleep 0.8
+for attempt in {1..100}; do
+  [[ ! -f "$STATE_DIR/${DB}_${RESUME_COLL}_checkpoint.wal/MANIFEST" ]] || break
+  sleep 0.05
+done
 echo "Simulating sudden process crash (kill -9 ${MIGRATE_PID})..."
 kill -9 ${MIGRATE_PID} 2>/dev/null || true
 wait ${MIGRATE_PID} 2>/dev/null || true
 
 echo "Inspecting persisted checkpoint after crash:"
-$BIN resume --checkpoint-file ".checkpoints/${DB}_${RESUME_COLL}_checkpoint.json"
+"$BIN" resume --checkpoint-file "$STATE_DIR/${DB}_${RESUME_COLL}_checkpoint.wal"
 
 echo "Restarting migration (resuming from checkpoint)..."
-$BIN migrate \
+"$BIN" migrate \
+  --checkpoint-dir "$STATE_DIR" \
   --source "${SOURCE_URI}" \
   --target "${TARGET_URI}" \
   --db "${DB}" \
@@ -124,12 +133,12 @@ $BIN migrate \
   --batch-size 500
 
 echo "Verifying resumed migration integrity..."
-$BIN verify \
+"$BIN" verify \
   --source "${SOURCE_URI}" \
   --target "${TARGET_URI}" \
   --db "${DB}" \
   --collection "${RESUME_COLL}" \
-  --checkpoint-file ".checkpoints/${DB}_${RESUME_COLL}_checkpoint.json"
+  --checkpoint-file "$STATE_DIR/${DB}_${RESUME_COLL}_checkpoint.wal"
 
 echo "[7/7] Testing Live CDC Mutation Streaming..."
 (
@@ -141,12 +150,19 @@ echo "[7/7] Testing Live CDC Mutation Streaming..."
   "
 ) &
 
-$BIN stream \
+"$BIN" stream \
   --source "${SOURCE_URI}" \
   --target "${TARGET_URI}" \
   --db "${DB}" \
   --collection "${COLL}" \
+  --state-dir "$STATE_DIR/cdc" \
   --max-events 2
+
+docker exec mongo-target mongosh --quiet --eval "
+  const docs = db.getSiblingDB('${DB}').${COLL};
+  if (!docs.findOne({ _id: 88888, status: 'LIVE_CDC_2' })) quit(1);
+  if (!docs.findOne({ _id: 1, status: 'CDC_UPDATED_2' })) quit(1);
+"
 
 echo "=========================================================="
 echo " ALL TESTS PASSED: WiredTiger CDC & Checkpoint Resumption"

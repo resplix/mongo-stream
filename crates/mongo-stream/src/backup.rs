@@ -32,7 +32,10 @@ fn fingerprint(file: &mut File) -> Result<(u64, String)> {
 
 /// Transfer a completed snapshot archive via a journal and atomically publish the result.
 pub fn transfer(source: &Path, state_dir: &Path, output: &Path) -> Result<()> {
-    let mut source = File::open(source).context("open consistent MongoDB backup archive")?;
+    let source_path = source
+        .canonicalize()
+        .context("resolve physical backup archive")?;
+    let mut source = File::open(&source_path).context("open consistent MongoDB backup archive")?;
     ensure!(
         source.metadata()?.is_file(),
         "backup source must be a regular file"
@@ -102,9 +105,12 @@ pub fn transfer(source: &Path, state_dir: &Path, output: &Path) -> Result<()> {
         return Ok(());
     }
 
+    if let Ok(metadata) = fs::symlink_metadata(&stage) {
+        ensure!(metadata.is_file(), "backup staging path is occupied");
+        fs::remove_file(&stage)?;
+    }
     let mut staged = OpenOptions::new()
-        .create(true)
-        .truncate(true)
+        .create_new(true)
         .write(true)
         .open(&stage)?;
     let mut digest = blake3::Hasher::new();
@@ -133,22 +139,20 @@ pub fn transfer(source: &Path, state_dir: &Path, output: &Path) -> Result<()> {
     }
     source.seek(SeekFrom::Start(offset))?;
     tracing::info!(offset, size = artifact.size, "Transferring backup archive");
+    let mut buffer = vec![0; CHUNK_BYTES];
     while offset < artifact.size {
         let length = (artifact.size - offset).min(CHUNK_BYTES as u64) as usize;
-        let mut bytes = vec![0; length];
-        source.read_exact(&mut bytes)?;
-        let record = Record::Bytes {
+        let bytes = &mut buffer[..length];
+        source.read_exact(bytes)?;
+        journal.append(&Record::Bytes {
             offset,
             data: Binary {
                 subtype: BinarySubtype::Generic,
-                bytes,
+                bytes: bytes.to_vec(),
             },
-        };
-        journal.append(&record)?;
-        if let Record::Bytes { data, .. } = record {
-            staged.write_all(&data.bytes)?;
-            digest.update(&data.bytes);
-        }
+        })?;
+        staged.write_all(bytes)?;
+        digest.update(bytes);
         offset += length as u64;
     }
 

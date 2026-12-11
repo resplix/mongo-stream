@@ -27,4 +27,6 @@ tracing.workspace = true
 tracing-subscriber.workspace = true
 mongo-stream-state = { path = "../state" }
 blake3.workspace = true
+
+[dev-dependencies]
 tempfile.workspace = true
