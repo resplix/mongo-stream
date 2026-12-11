@@ -3,19 +3,19 @@
 //! Provides verifiable, chunk-sliced data movement from MongoDB snapshot cursors
 //! to a target database or backup store. Documents within each chunk are hashed
 //! into a BLAKE3 Merkle tree, yielding cryptographic batch proofs. Intra-chunk
-//! checkpoints persist the last processed `_id` and document count, enabling
-//! fine-grained crash resumption without re-reading terabytes of data.
+//! checkpoints persist progress and Merkle roots so completed chunks survive a restart.
 
 use chunk::ChunkRange;
 use futures::StreamExt;
 use mongodb::Client;
 use mongodb::bson::{Bson, Document, doc};
-use mongodb::options::{FindOptions, InsertManyOptions};
+use mongodb::error::ErrorKind;
+use mongodb::options::{FindOptions, InsertManyOptions, ReadConcern, WriteConcern};
 use serde::{Deserialize, Serialize};
 use shard::CheckpointManager;
 use snapshot::SnapshotAnchor;
 use thiserror::Error;
-use tracing::{debug, info};
+use tracing::info;
 
 #[derive(Error, Debug)]
 pub enum MigrateError {
@@ -282,25 +282,50 @@ impl ChunkMigrator {
         })
     }
 
-    /// Write batch to target with unordered insertion, handling duplicate keys gracefully.
+    /// Confirm duplicate documents against the same snapshot before checkpointing a replay.
     async fn write_batch(
         target_coll: &mongodb::Collection<Document>,
         batch: &[Document],
     ) -> Result<(), MigrateError> {
-        let opts = InsertManyOptions::builder().ordered(false).build();
-        match target_coll
+        let result = target_coll
             .insert_many(batch.to_vec())
-            .with_options(opts)
-            .await
+            .with_options(
+                InsertManyOptions::builder()
+                    .ordered(false)
+                    .write_concern(WriteConcern::majority())
+                    .build(),
+            )
+            .await;
+        let Err(error) = result else { return Ok(()) };
+        let ErrorKind::InsertMany(failure) = error.kind.as_ref() else {
+            return Err(error.into());
+        };
+        let duplicates = failure.write_errors.as_deref().unwrap_or_default();
+        if failure.write_concern_error.is_some()
+            || duplicates.is_empty()
+            || duplicates.iter().any(|failure| failure.code != 11000)
         {
-            Ok(_) => Ok(()),
-            Err(e) => {
-                // In unordered insert_many, if some documents already exist (e.g. from prior partial run),
-                // duplicate key errors (code 11000) are expected and non-fatal.
-                debug!("Batch insert encountered duplicates or partial errors: {e}");
-                Ok(())
+            return Err(error.into());
+        }
+
+        for failure in duplicates {
+            let expected = batch.get(failure.index).ok_or_else(|| {
+                MigrateError::VerificationFailed("duplicate index outside migration batch".into())
+            })?;
+            let id = expected.get("_id").ok_or_else(|| {
+                MigrateError::VerificationFailed("snapshot document missing _id".into())
+            })?;
+            let existing = target_coll
+                .find_one(doc! { "_id": id })
+                .read_concern(ReadConcern::majority())
+                .await?;
+            if existing.as_ref() != Some(expected) {
+                return Err(MigrateError::VerificationFailed(format!(
+                    "destination has different data for snapshot document {id}"
+                )));
             }
         }
+        Ok(())
     }
 }
 
