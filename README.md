@@ -30,6 +30,21 @@ make backup-transfer SOURCE=/source-mount/mongo-data.tar \
   STATE_DIR=/durable-state/backup-job OUTPUT=/destination-mount/mongo-data.tar
 ```
 
+### Relay mode
+
+Use `--mode relay` to transfer a completed snapshot archive through two bounded WAL spools. A destination worker writes into the restore file during transfer. Rerun the same command with the same immutable source and paths after an interruption. Use the restore file after verification succeeds.
+
+```bash
+mongo-stream backup-transfer --mode relay --source /source-mount/mongo-data.tar \
+  --state-dir /relay-mount/job-42 --destination-state-dir /destination-state/job-42 \
+  --output /restore-mount/mongo-data.tar
+
+make backup-relay SOURCE=/source-mount/mongo-data.tar STATE_DIR=/relay-mount/job-42 \
+  DESTINATION_STATE_DIR=/destination-state/job-42 OUTPUT=/restore-mount/mongo-data.tar
+```
+
+Both spool directories must be accessible to the CLI and can be on separate mounts. Each spool defaults to 64 MiB. Configure them with `--relay-max-bytes` and `--destination-max-bytes`, and set the filesystem reserve with `--minimum-free-bytes` (32 MiB by default). The restore filesystem needs room for the resulting backup. Start MongoDB from a verified restore using your deployment's restore procedure.
+
 ## Live source-to-destination replication
 
 The live stream uses MongoDB Change Streams. It durably journals each BSON event and opaque resume token before applying the event. A target transaction commits each supported mutation and its receipt in `_mongo_stream_receipts`. On restart, the CLI replays a pending event, then resumes the source cursor after the last captured token. The same receipt makes replay safe if the destination commit succeeded before the CLI checkpointed it. [MongoDB resume tokens](https://www.mongodb.com/docs/manual/changestreams/#resume-tokens) · [MongoDB transactions](https://www.mongodb.com/docs/manual/core/transactions/).
