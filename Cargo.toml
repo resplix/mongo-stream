@@ -21,5 +21,6 @@ anyhow = "1"
 thiserror = "1"
 tracing = "0.1"
 tracing-subscriber = { version = "0.3", features = ["env-filter"] }
-wal_rs = { package = "resplix-wal-rs", version = "=0.2.0" }
+wal_rs = { package = "resplix-wal-rs", version = "=0.2.0", features = ["sentinel"] }
+sentinel_io = { package = "resplix-sentinel-io", version = "1" }
 tempfile = "3"

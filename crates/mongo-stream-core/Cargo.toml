@@ -19,6 +19,7 @@ thiserror.workspace = true
 tokio.workspace = true
 tracing.workspace = true
 wal_rs.workspace = true
+sentinel_io.workspace = true
 
 [dev-dependencies]
 tempfile.workspace = true

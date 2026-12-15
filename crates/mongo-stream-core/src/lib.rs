@@ -3,6 +3,7 @@
 mod backup;
 mod chunk;
 mod coordinator;
+pub mod dataset;
 mod migrate;
 pub mod oplog;
 mod shard;

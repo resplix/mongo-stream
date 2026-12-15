@@ -15,6 +15,7 @@ use mongodb::error::ErrorKind;
 use mongodb::options::{FindOptions, InsertManyOptions, ReadConcern, WriteConcern};
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
+use std::collections::BTreeMap;
 use tracing::info;
 
 #[derive(Error, Debug)]
@@ -47,14 +48,15 @@ impl MerkleTree {
 
     /// Hash a MongoDB BSON Document deterministically with BLAKE3 and add as a leaf.
     pub fn add_document(&mut self, doc: &Document) {
+        let canonical = canonicalize_document(doc);
         let mut hasher = blake3::Hasher::new();
-        // Serialize document into canonical BSON bytes
+        // Serialize canonicalized document into deterministic BSON bytes.
         let mut buf = Vec::new();
-        if doc.to_writer(&mut buf).is_ok() {
+        if canonical.to_writer(&mut buf).is_ok() {
             hasher.update(&buf);
         } else {
             // Fallback: hash the string representation
-            hasher.update(doc.to_string().as_bytes());
+            hasher.update(canonical.to_string().as_bytes());
         }
         let hash = *hasher.finalize().as_bytes();
         self.leaf_hashes.push(hash);
@@ -319,7 +321,12 @@ impl ChunkMigrator {
                 .find_one(doc! { "_id": id })
                 .read_concern(ReadConcern::majority())
                 .await?;
-            if existing.as_ref() != Some(expected) {
+            if existing
+                .as_ref()
+                .map(canonicalize_document)
+                .as_ref()
+                != Some(&canonicalize_document(expected))
+            {
                 return Err(MigrateError::VerificationFailed(format!(
                     "destination has different data for snapshot document {id}"
                 )));
@@ -378,8 +385,15 @@ impl MigrationVerifier {
             .database(&self.db_name)
             .collection::<Document>(&self.coll_name);
 
-        let source_count = source_coll.count_documents(doc! {}).await?;
-        let target_count = target_coll.count_documents(doc! {}).await?;
+        let (source_count, target_count) = if let Some(cp) = checkpoint {
+            let source_count = cp.total_docs_processed;
+            let target_count = target_coll.count_documents(doc! {}).await?;
+            (source_count, target_count)
+        } else {
+            let source_count = source_coll.count_documents(doc! {}).await?;
+            let target_count = target_coll.count_documents(doc! {}).await?;
+            (source_count, target_count)
+        };
 
         info!(
             source_docs = source_count,
@@ -475,6 +489,26 @@ impl MigrationVerifier {
     }
 }
 
+fn canonicalize_document(doc: &Document) -> Document {
+    let sorted: BTreeMap<&str, Bson> = doc
+        .iter()
+        .map(|(k, v)| (k.as_str(), canonicalize_bson(v)))
+        .collect();
+    let mut out = Document::new();
+    for (k, v) in sorted {
+        out.insert(k, v);
+    }
+    out
+}
+
+fn canonicalize_bson(value: &Bson) -> Bson {
+    match value {
+        Bson::Document(doc) => Bson::Document(canonicalize_document(doc)),
+        Bson::Array(items) => Bson::Array(items.iter().map(canonicalize_bson).collect()),
+        other => other.clone(),
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -501,6 +535,12 @@ mod tests {
         tree3.add_document(&doc_a);
         tree3.add_document(&doc! { "_id": 2, "name": "Modified" });
         assert_ne!(tree1.root(), tree3.root());
+
+        // Key order differences (such as _id promotion on insert) must hash identically.
+        let mut tree4 = MerkleTree::new();
+        tree4.add_document(&doc! { "name": "Alpha", "_id": 1 });
+        tree4.add_document(&doc! { "name": "Beta", "_id": 2 });
+        assert_eq!(tree1.root(), tree4.root());
     }
 
     #[test]

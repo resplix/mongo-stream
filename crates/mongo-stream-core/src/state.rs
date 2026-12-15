@@ -1,9 +1,15 @@
-use std::{marker::PhantomData, path::Path};
+use std::{marker::PhantomData, path::Path, time::Duration};
 
 use anyhow::{Result, bail};
 use mongodb::bson;
 use serde::{Deserialize, Serialize, de::DeserializeOwned};
-use wal_rs::{AppendOutcome, Writer};
+use tracing::warn;
+use wal_rs::{
+    AppendOutcome, Writer, WriterOptions,
+    sentinel::{ShutdownSignals, StorageProbe},
+};
+
+const SLOW_SYNC_THRESHOLD: Duration = Duration::from_millis(250);
 
 #[derive(Serialize, Deserialize)]
 struct Entry<T> {
@@ -13,12 +19,20 @@ struct Entry<T> {
 /// A typed journal. Acknowledgement follows publication of the durable prefix.
 pub struct Journal<T> {
     writer: Writer,
+    probe: StorageProbe,
     kind: PhantomData<T>,
 }
 
 impl<T: Serialize + DeserializeOwned> Journal<T> {
     pub fn open(path: &Path) -> Result<Self> {
-        let writer = Writer::open(path)?;
+        Self::finish_open(Writer::open(path)?)
+    }
+
+    pub fn open_bounded(path: &Path, options: WriterOptions, max_retained_bytes: u64) -> Result<Self> {
+        Self::finish_open(Writer::open_bounded(path, options, max_retained_bytes)?)
+    }
+
+    fn finish_open(writer: Writer) -> Result<Self> {
         let mut total = 0;
         for record in writer.replay() {
             record?;
@@ -26,6 +40,7 @@ impl<T: Serialize + DeserializeOwned> Journal<T> {
         }
         let mut journal = Self {
             writer,
+            probe: StorageProbe::new(SLOW_SYNC_THRESHOLD),
             kind: PhantomData,
         };
         let complete = journal.writer.next_sequence_id();
@@ -37,6 +52,10 @@ impl<T: Serialize + DeserializeOwned> Journal<T> {
             journal.sync()?;
         }
         Ok(journal)
+    }
+
+    pub fn watch_shutdown(&mut self, signals: ShutdownSignals) {
+        self.writer.watch_shutdown(signals);
     }
 
     pub fn replay(&self) -> impl Iterator<Item = Result<(u64, T)>> + '_ {
@@ -60,10 +79,17 @@ impl<T: Serialize + DeserializeOwned> Journal<T> {
         Ok(sequence)
     }
 
+    pub fn reclaim_before(&mut self, acknowledged: u64) -> Result<u64> {
+        Ok(self.writer.reclaim_before(acknowledged)?)
+    }
+
     fn sync(&mut self) -> Result<()> {
-        let result = self.writer.sync()?;
-        if !matches!(result, AppendOutcome::Durable) {
-            bail!("journal sync did not complete: {result:?}");
+        let observation = self.writer.sync_observed(&self.probe)?;
+        if let Some(event) = observation.event {
+            warn!(event = ?event, "WAL storage sync telemetry event");
+        }
+        if !matches!(observation.outcome, AppendOutcome::Durable) {
+            bail!("journal sync did not complete: {:?}", observation.outcome);
         }
         Ok(())
     }

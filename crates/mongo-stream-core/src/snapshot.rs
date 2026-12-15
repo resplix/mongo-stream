@@ -83,20 +83,12 @@ impl SnapshotAnchor {
             }
         }
 
-        // If running in a standalone mongod where cluster time is not enabled,
-        // use wall time as fallback timestamp (time: now, increment: 1)
-        debug!(
-            "Replica set cluster time not found; generating synthetic timestamp from wall clock"
-        );
-        let now_secs = SystemTime::now()
-            .duration_since(UNIX_EPOCH)
-            .unwrap_or_default()
-            .as_secs() as u32;
-        let synthetic_ts = Timestamp {
-            time: now_secs,
-            increment: 1,
-        };
-        Ok(Self::new(synthetic_ts))
+        // Standalone mongod instances without an oplog/clusterTime cannot serve
+        // atClusterTime snapshot reads consistently across parallel workers.
+        debug!("Replica set cluster time not found; snapshot reads require replica set or sharded cluster");
+        Err(SnapshotError::ClusterTimeUnavailable(
+            "atClusterTime snapshots require a MongoDB replica set or sharded cluster".into(),
+        ))
     }
 
     /// Build a MongoDB `ReadConcern` configured for `snapshot` level.

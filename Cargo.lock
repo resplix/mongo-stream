@@ -1168,6 +1168,7 @@ dependencies = [
  "mongo-stream-core",
  "mongodb",
  "resplix-backup-relay",
+ "resplix-sentinel-io",
  "serde_json",
  "tokio",
  "tracing",
@@ -1183,6 +1184,7 @@ dependencies = [
  "futures",
  "hex",
  "mongodb",
+ "resplix-sentinel-io",
  "resplix-wal-rs",
  "serde",
  "serde_json",
@@ -1515,9 +1517,9 @@ checksum = "1e061d1b48cb8d38042de4ae0a7a6401009d6143dc80d2e2d6f31f0bdd6470c7"
 
 [[package]]
 name = "resplix-backup-relay"
-version = "0.1.0"
+version = "0.2.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "32d346a54c38c1cb6b66c7de3373c65dad7df2370d052da96c5d407e0ce24547"
+checksum = "3b659615d152f91d26657bafb931f3b9116ad58af2e2d05b7a29fb18ad17b6a4"
 dependencies = [
  "blake3",
  "resplix-sentinel-io",
@@ -1544,6 +1546,7 @@ checksum = "6685fc439aa5baadf211b6f4a3a03f2c2db9e4416ee49fbbf6f2d47246d45419"
 dependencies = [
  "crc32c",
  "libc",
+ "resplix-sentinel-io",
  "tempfile",
  "thiserror 1.0.69",
  "windows-sys 0.61.2",

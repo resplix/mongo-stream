@@ -6,7 +6,8 @@ use anyhow::{Context, Result, bail, ensure};
 use futures::StreamExt;
 use mongodb::{Client, bson::Timestamp};
 use serde::{Deserialize, Serialize};
-use tracing::info;
+use tracing::{info, warn};
+use wal_rs::sentinel::ShutdownSignals;
 
 #[derive(Serialize, Deserialize)]
 enum Record {
@@ -131,8 +132,21 @@ pub async fn run(source: Client, target: Option<Client>, config: Config) -> Resu
     }
     let path = config.state_dir.clone();
     let identity = config.identity.clone();
-    let (mut journal, mut recovered) =
-        tokio::task::spawn_blocking(move || recover(&path, &identity)).await??;
+    let shutdown = match ShutdownSignals::install() {
+        Ok(signals) => Some(signals),
+        Err(error) => {
+            warn!(error = %error, "could not install Sentinel shutdown signal handler");
+            None
+        }
+    };
+    let (mut journal, mut recovered) = tokio::task::spawn_blocking(move || {
+        let (mut journal, recovered) = recover(&path, &identity)?;
+        if let Some(signals) = shutdown {
+            journal.watch_shutdown(signals);
+        }
+        Ok::<_, anyhow::Error>((journal, recovered))
+    })
+    .await??;
     let start = if let Some(start) = recovered.start {
         ensure!(
             config
@@ -184,6 +198,10 @@ pub async fn run(source: Client, target: Option<Client>, config: Config) -> Resu
     let mut stream = streamer.open_journal_stream(start, recovered.token).await?;
     info!(db = %config.db, collection = %config.collection, "CDC streaming active");
     while let Some(event) = stream.next().await {
+        if let Some(signal) = shutdown.and_then(|signals| signals.received()) {
+            info!(signal = ?signal, "Shutdown requested; stopping CDC intake cleanly");
+            return Ok(count);
+        }
         let event = event?;
         let _ = event
             .resume_token

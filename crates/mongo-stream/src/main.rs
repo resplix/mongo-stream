@@ -97,8 +97,9 @@ enum Commands {
         stream_after: bool,
     },
 
-    /// Stream MongoDB changes through a durable local journal
-    Stream {
+    /// Stream MongoDB changes through a durable local journal.
+    #[command(alias = "stream")]
+    Cdc {
         /// Source MongoDB connection URI
         #[arg(
             short,
@@ -120,7 +121,7 @@ enum Commands {
         collection: String,
 
         /// Directory for this stream's WAL (defaults to a job-specific directory)
-        #[arg(long)]
+        #[arg(long = "spool-dir", alias = "state-dir")]
         state_dir: Option<PathBuf>,
 
         /// Maximum events to stream before stopping (optional)
@@ -159,33 +160,38 @@ enum Commands {
         checkpoint_file: Option<PathBuf>,
     },
 
-    /// Transfer a completed physical MongoDB snapshot archive with WAL resumption
-    BackupTransfer {
+    /// Transfer a completed physical MongoDB snapshot archive in archive or bounded relay mode.
+    /// Use `--output -` in relay mode to stream verified bytes from `RestoreReader` (`io::Read`) to stdout.
+    #[command(alias = "backup-transfer")]
+    Transfer {
         /// Immutable archive from a consistent storage snapshot or cleanly stopped MongoDB instance
         #[arg(long)]
         source: PathBuf,
 
-        /// Local WAL directory for archive bytes and offsets
-        #[arg(long)]
+        /// Local WAL spool directory for archive bytes and offsets
+        #[arg(long = "spool-dir", alias = "state-dir")]
         state_dir: PathBuf,
 
-        /// Destination file. Archive mode requires hard-link support.
+        /// Destination file (`-` in relay mode streams via `RestoreReader` to stdout).
         #[arg(long)]
         output: PathBuf,
         /// Archive keeps the full transfer journal. Relay bounds both spools.
         #[arg(long, value_enum, default_value = "archive")]
         mode: BackupTransferMode,
         /// State directory for the destination spool in relay mode
-        #[arg(long, required_if_eq("mode", "relay"))]
+        #[arg(long = "dest-spool-dir", alias = "destination-state-dir", required_if_eq("mode", "relay"))]
         destination_state_dir: Option<PathBuf>,
-        /// Encoded byte limit for the source-side WAL spool
+        /// Chunk payload size in bytes for bounded relay mode
         #[arg(long, requires = "destination_state_dir")]
+        chunk_bytes: Option<u32>,
+        /// Encoded byte limit for the source-side WAL spool
+        #[arg(long = "spool-max-bytes", alias = "relay-max-bytes", requires = "destination_state_dir")]
         relay_max_bytes: Option<u64>,
         /// Encoded byte limit for the destination spool
-        #[arg(long, requires = "destination_state_dir")]
+        #[arg(long = "dest-spool-max-bytes", alias = "destination-max-bytes", requires = "destination_state_dir")]
         destination_max_bytes: Option<u64>,
         /// Minimum free filesystem space to reserve at each spool
-        #[arg(long, requires = "destination_state_dir")]
+        #[arg(long = "min-free-bytes", alias = "minimum-free-bytes", requires = "destination_state_dir")]
         minimum_free_bytes: Option<u64>,
     },
 
@@ -194,6 +200,44 @@ enum Commands {
         /// Checkpoint WAL directory or legacy JSON file
         #[arg(short, long)]
         checkpoint_file: PathBuf,
+    },
+
+    /// Seed the embedded deterministic chaotic ledger dataset (no external scripts).
+    Seed {
+        #[arg(
+            short,
+            long,
+            default_value = "mongodb://localhost:27017/?replicaSet=rs0&directConnection=true"
+        )]
+        target: String,
+        #[arg(short, long, default_value = "test")]
+        db: String,
+        #[arg(short, long, default_value = "resplix_orders")]
+        collection: String,
+        #[arg(long, default_value_t = 42)]
+        seed: u64,
+        #[arg(long, default_value_t = 500)]
+        rows: usize,
+        #[arg(long)]
+        reset: bool,
+    },
+
+    /// Simulate live insert/update/replace/delete mutations to exercise MongoDB CDC.
+    ChaosCdc {
+        #[arg(
+            short,
+            long,
+            default_value = "mongodb://localhost:27017/?replicaSet=rs0&directConnection=true"
+        )]
+        source: String,
+        #[arg(short, long, default_value = "test")]
+        db: String,
+        #[arg(short, long, default_value = "resplix_orders")]
+        collection: String,
+        #[arg(long, default_value_t = 7)]
+        seed: u64,
+        #[arg(long, default_value_t = 60)]
+        rounds: usize,
     },
 }
 
@@ -254,7 +298,7 @@ async fn main() -> Result<()> {
             )
             .await?;
         }
-        Commands::Stream {
+        Commands::Cdc {
             source,
             target,
             db,
@@ -288,12 +332,13 @@ async fn main() -> Result<()> {
             )
             .await?;
         }
-        Commands::BackupTransfer {
+        Commands::Transfer {
             source,
             state_dir,
             output,
             mode,
             destination_state_dir,
+            chunk_bytes,
             relay_max_bytes,
             destination_max_bytes,
             minimum_free_bytes,
@@ -301,41 +346,86 @@ async fn main() -> Result<()> {
             BackupTransferMode::Archive => {
                 anyhow::ensure!(
                     destination_state_dir.is_none(),
-                    "--destination-state-dir is available in relay mode"
+                    "--dest-spool-dir is available in relay mode"
                 );
                 tokio::task::spawn_blocking(move || transfer_backup(&source, &state_dir, &output))
                     .await??;
             }
             BackupTransferMode::Relay => {
                 let destination =
-                    destination_state_dir.context("relay mode requires --destination-state-dir")?;
+                    destination_state_dir.context("relay mode requires --dest-spool-dir")?;
                 let defaults = resplix_backup_relay::Config::default();
                 let config = resplix_backup_relay::Config {
+                    chunk_bytes: chunk_bytes.unwrap_or(defaults.chunk_bytes),
                     relay_bytes: relay_max_bytes.unwrap_or(defaults.relay_bytes),
                     destination_bytes: destination_max_bytes.unwrap_or(defaults.destination_bytes),
                     minimum_free_bytes: minimum_free_bytes.unwrap_or(defaults.minimum_free_bytes),
-                    ..defaults
                 };
+                let is_stdout = output.as_os_str() == "-";
                 let result = tokio::task::spawn_blocking(move || {
-                    let sink = resplix_backup_relay::RestoreFile::open(&output)?;
-                    #[cfg(feature = "relay-chaos")]
-                    let mut sink = relay_chaos::CrashSink(sink);
-                    #[cfg(not(feature = "relay-chaos"))]
-                    let mut sink = sink;
-                    resplix_backup_relay::relay_backup(
-                        &source,
-                        &state_dir,
-                        &destination,
-                        config,
-                        &mut sink,
-                    )
+                    if is_stdout {
+                        stream_to_stdout(&source, &state_dir, &destination, config)
+                    } else {
+                        let sink = resplix_backup_relay::RestoreFile::open(&output)?;
+                        #[cfg(feature = "relay-chaos")]
+                        let mut sink = relay_chaos::CrashSink(sink);
+                        #[cfg(not(feature = "relay-chaos"))]
+                        let mut sink = sink;
+                        resplix_backup_relay::relay_backup(
+                            &source,
+                            &state_dir,
+                            &destination,
+                            config,
+                            &mut sink,
+                        )
+                    }
                 })
                 .await??;
-                info!(bytes = result.bytes, "Relay restore file verified");
+                if !is_stdout {
+                    info!(bytes = result.bytes, "Relay restore file verified");
+                }
             }
         },
         Commands::Resume { checkpoint_file } => {
             handle_resume_info(&checkpoint_file).await?;
+        }
+        Commands::Seed {
+            target,
+            db,
+            collection,
+            seed,
+            rows,
+            reset,
+        } => {
+            let client = create_client(&target).await?;
+            let inserted = mongo_stream_core::dataset::seed_orders(
+                &client,
+                &db,
+                &collection,
+                seed,
+                rows,
+                reset,
+            )
+            .await?;
+            println!("seeded_docs={inserted}");
+        }
+        Commands::ChaosCdc {
+            source,
+            db,
+            collection,
+            seed,
+            rounds,
+        } => {
+            let client = create_client(&source).await?;
+            let (ins, upd, rep, del) = mongo_stream_core::dataset::run_cdc_mutations(
+                &client,
+                &db,
+                &collection,
+                seed,
+                rounds,
+            )
+            .await?;
+            println!("cdc_mutations inserts={ins} updates={upd} replaces={rep} deletes={del}");
         }
     }
 
@@ -629,4 +719,45 @@ async fn create_client(uri: &str) -> Result<Client> {
         .await
         .with_context(|| format!("Failed to parse MongoDB URI: {uri}"))?;
     Client::with_options(opts).context("Failed to construct MongoDB client")
+}
+
+fn stream_to_stdout(
+    source: &Path,
+    relay_dir: &Path,
+    destination_dir: &Path,
+    config: resplix_backup_relay::Config,
+) -> std::result::Result<resplix_backup_relay::BackupIdentity, resplix_backup_relay::RelayError> {
+    use std::io::{self, Read, Write};
+    resplix_backup_relay::relay_with_reader(
+        &resplix_backup_relay::BackupFile(source),
+        relay_dir,
+        destination_dir,
+        config,
+        b"stdout-stream",
+        |reader| {
+            if reader.durable_offset() != 0 {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidInput,
+                    "stdout relay cannot resume from a nonzero checkpoint; pass a file path to --output",
+                ));
+            }
+            reader.confirm_resume()?;
+            let mut stdout = io::stdout().lock();
+            let mut hasher = blake3::Hasher::new();
+            let mut total = 0u64;
+            while let Some(chunk) = reader.next_chunk()? {
+                let mut buf = vec![0u8; chunk.bytes];
+                reader.read_exact(&mut buf)?;
+                stdout.write_all(&buf)?;
+                stdout.flush()?;
+                hasher.update(&buf);
+                total += buf.len() as u64;
+                reader.acknowledge()?;
+            }
+            reader.verify(resplix_backup_relay::BackupIdentity {
+                bytes: total,
+                blake3: *hasher.finalize().as_bytes(),
+            })
+        },
+    )
 }
