@@ -1,4 +1,4 @@
-.PHONY: all build check test db-start db-stop db-reset migrate verify stream plan backup-transfer backup-relay durability-e2e e2e
+.PHONY: all build check test db-start db-stop db-reset migrate verify stream plan backup-transfer backup-relay durability-e2e e2e test-fault
 
 all: check build
 
@@ -66,3 +66,7 @@ backup-relay:
 durability-e2e:
 	cargo build --locked --features relay-chaos
 	bash test/test-durability.sh
+
+test-fault:
+	cargo build --locked -p mongo-stream --example mongo_fault_proxy --bin mongo-stream
+	python3 test/test-fault-resume.py

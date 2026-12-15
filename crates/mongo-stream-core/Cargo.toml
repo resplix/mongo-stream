@@ -22,5 +22,4 @@ wal_rs.workspace = true
 sentinel_io.workspace = true
 
 [dev-dependencies]
-fault-harness.workspace = true
 tempfile.workspace = true
