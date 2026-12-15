@@ -23,4 +23,5 @@ tracing = "0.1"
 tracing-subscriber = { version = "0.3", features = ["env-filter"] }
 wal_rs = { package = "resplix-wal-rs", version = "=0.2.0", features = ["sentinel"] }
 sentinel_io = { package = "resplix-sentinel-io", version = "1" }
+fault-harness = "0.2"
 tempfile = "3"

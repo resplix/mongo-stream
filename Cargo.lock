@@ -545,6 +545,19 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "da7c62ceae207dd37ea5b845da6a0696c799f85e97da1ab5b7910be3c1c80223"
 
 [[package]]
+name = "fault-harness"
+version = "0.2.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "5384fe2de906c5e2064081134ad157a6b794be9f84223ec6a010a677063b7b8e"
+dependencies = [
+ "resplix-wal-rs",
+ "serde",
+ "serde_json",
+ "tempfile",
+ "tokio",
+]
+
+[[package]]
 name = "find-msvc-tools"
 version = "0.1.15"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -1165,6 +1178,7 @@ dependencies = [
  "anyhow",
  "blake3",
  "clap",
+ "fault-harness",
  "mongo-stream-core",
  "mongodb",
  "resplix-backup-relay",
@@ -1181,6 +1195,7 @@ version = "0.1.0"
 dependencies = [
  "anyhow",
  "blake3",
+ "fault-harness",
  "futures",
  "hex",
  "mongodb",
