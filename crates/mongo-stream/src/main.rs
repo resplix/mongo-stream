@@ -202,7 +202,7 @@ enum Commands {
         checkpoint_file: PathBuf,
     },
 
-    /// Seed the embedded deterministic chaotic ledger dataset (no external scripts).
+    /// Seed the embedded deterministic chaotic ledger dataset using parallel batch workers.
     Seed {
         #[arg(
             short,
@@ -218,6 +218,15 @@ enum Commands {
         seed: u64,
         #[arg(long, default_value_t = 500)]
         rows: usize,
+        #[arg(
+            long,
+            help = "Target dataset size (e.g. 16MB, 1GiB, 20GB); overrides --rows"
+        )]
+        size: Option<String>,
+        #[arg(long, default_value = "ledger", help = "Shape profile: ledger|wide|skewed")]
+        profile: String,
+        #[arg(long, default_value_t = 4, help = "Concurrent insert_many worker tasks")]
+        workers: usize,
         #[arg(long)]
         reset: bool,
     },
@@ -395,19 +404,39 @@ async fn main() -> Result<()> {
             collection,
             seed,
             rows,
+            size,
+            profile,
+            workers,
             reset,
         } => {
+            let profile: mongo_stream_core::seeder::DatasetProfile = profile.parse()?;
+            let seed_target = match size {
+                Some(ref raw) => mongo_stream_core::seeder::SeedTarget::Bytes(
+                    mongo_stream_core::seeder::parse_byte_size(raw)?,
+                ),
+                None => mongo_stream_core::seeder::SeedTarget::Rows(rows),
+            };
             let client = create_client(&target).await?;
-            let inserted = mongo_stream_core::dataset::seed_orders(
+            let stats = mongo_stream_core::seeder::seed_orders_batched(
                 &client,
                 &db,
                 &collection,
                 seed,
-                rows,
+                seed_target,
+                workers,
                 reset,
+                profile,
             )
             .await?;
-            println!("seeded_docs={inserted}");
+            let mb_s = if stats.elapsed_secs > 0.0 {
+                (stats.approx_bytes as f64 / 1_000_000.0) / stats.elapsed_secs
+            } else {
+                0.0
+            };
+            println!(
+                "seeded_docs={} approx_bytes={} elapsed_secs={:.2} throughput_mb_s={:.2}",
+                stats.docs_inserted, stats.approx_bytes, stats.elapsed_secs, mb_s
+            );
         }
         Commands::ChaosCdc {
             source,

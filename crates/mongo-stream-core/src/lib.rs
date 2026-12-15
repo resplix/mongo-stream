@@ -6,6 +6,7 @@ mod coordinator;
 pub mod dataset;
 mod migrate;
 pub mod oplog;
+pub mod seeder;
 mod shard;
 mod snapshot;
 mod state;
