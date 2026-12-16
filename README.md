@@ -45,6 +45,12 @@ make backup-relay SOURCE=/source-mount/mongo-data.tar STATE_DIR=/relay-mount/job
 
 Both spool directories must be accessible to the CLI and can be on separate mounts. Each spool defaults to 64 MiB. Configure them with `--relay-max-bytes` and `--destination-max-bytes`, and set the filesystem reserve with `--minimum-free-bytes` (32 MiB by default). The restore filesystem needs room for the resulting backup. Start MongoDB from a verified restore using your deployment's restore procedure.
 
+#### Spool directory roles
+
+`--state-dir` (Make variable `STATE_DIR`) is the **relay WAL spool**: it journals source chunks received from the immutable archive. `--destination-state-dir` (Make variable `DESTINATION_STATE_DIR`) is the **destination WAL spool**: it journals chunks handed off to the restore worker and contains the `RESTORE` checkpoint for bytes durably written to the output file. Each directory has its own `chunks/` WAL and job binding state. When the destination spool reaches its limit, it backpressures the relay; source reads pause once the relay spool also reaches its limit.
+
+`--output` (Make variable `OUTPUT`) names the separate restore artifact, which must have room for the complete backup. The spool limits bound the two WAL buffers, not the final archive. Keep the source archive, both spool directories, output path, and chunk size unchanged to resume. The relay verifies the completed file's length and BLAKE3 digest before it is restored into MongoDB. `make durability-e2e` exercises relay crash recovery and restores the resulting archive; `make test-fault` covers the separate live CDC path.
+
 ## Live source-to-destination replication
 
 The live stream uses MongoDB Change Streams. It durably journals each BSON event and opaque resume token before applying the event. A target transaction commits each supported mutation and its receipt in `_mongo_stream_receipts`. On restart, the CLI replays a pending event, then resumes the source cursor after the last captured token. The same receipt makes replay safe if the destination commit succeeded before the CLI checkpointed it. [MongoDB resume tokens](https://www.mongodb.com/docs/manual/changestreams/#resume-tokens) · [MongoDB transactions](https://www.mongodb.com/docs/manual/core/transactions/).
