@@ -51,6 +51,26 @@ Both spool directories must be accessible to the CLI and can be on separate moun
 
 `--output` (Make variable `OUTPUT`) names the separate restore artifact, which must have room for the complete backup. The spool limits bound the two WAL buffers, not the final archive. Keep the source archive, both spool directories, output path, and chunk size unchanged to resume. The relay verifies the completed file's length and BLAKE3 digest before it is restored into MongoDB. `make durability-e2e` exercises relay crash recovery and restores the resulting archive; `make test-fault` covers the separate live CDC path.
 
+### Restore a physical archive
+
+`restore` sends an immutable archive through the bounded WAL spools, verifies
+its BLAKE3 identity, safely extracts it, and publishes a new private WiredTiger
+`dbPath`. It refuses to overwrite an existing target. Keep the source archive
+and spool paths stable when resuming. Start MongoDB only after the command
+succeeds, using a compatible MongoDB version:
+
+```bash
+mongo-stream restore --source /backups/mongo-data.tar \
+  --target-dir /restore/mongo-dbpath \
+  --spool-dir /restore/state/relay \
+  --dest-spool-dir /restore/state/destination
+
+mongod --dbpath /restore/mongo-dbpath
+```
+
+The restored data directory needs capacity for the full extracted backup; the
+spools only bound transfer buffering.
+
 ## Live source-to-destination replication
 
 The live stream uses MongoDB Change Streams. It durably journals each BSON event and opaque resume token before applying the event. A target transaction commits each supported mutation and its receipt in `_mongo_stream_receipts`. On restart, the CLI replays a pending event, then resumes the source cursor after the last captured token. The same receipt makes replay safe if the destination commit succeeded before the CLI checkpointed it. [MongoDB resume tokens](https://www.mongodb.com/docs/manual/changestreams/#resume-tokens) · [MongoDB transactions](https://www.mongodb.com/docs/manual/core/transactions/).
