@@ -444,7 +444,6 @@ async fn main() -> Result<()> {
             .await??;
             info!(
                 bytes = identity.bytes,
-                blake3 = %hex::encode(identity.blake3),
                 "Verified MongoDB restore files; start mongod with the restored dbPath when ready"
             );
         }
