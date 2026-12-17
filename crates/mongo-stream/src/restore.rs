@@ -5,7 +5,7 @@ use std::{
 };
 
 use anyhow::{Context, Result, ensure};
-use resplix_backup_relay::{BackupFile, BackupIdentity, Config, RestoreFile, relay_backup};
+use resplix_backup_relay::{BackupIdentity, Config, RestoreFile, relay_backup};
 
 /// Relay an immutable physical archive to a private file, verify it, then unpack
 /// it into a new data directory. The MongoDB process must not use this directory
@@ -32,7 +32,7 @@ pub fn restore_archive(
 
     let mut sink = RestoreFile::open(&archive_path)?;
     let identity = relay_backup(
-        &BackupFile(source),
+        source,
         relay_dir,
         destination_dir,
         config,
