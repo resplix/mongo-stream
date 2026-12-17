@@ -14,6 +14,7 @@ use tracing_subscriber::FmtSubscriber;
 
 #[cfg(feature = "relay-chaos")]
 mod relay_chaos;
+mod restore;
 
 #[derive(Parser, Debug)]
 #[command(name = "mongo-stream")]
@@ -192,6 +193,25 @@ enum Commands {
         destination_max_bytes: Option<u64>,
         /// Minimum free filesystem space to reserve at each spool
         #[arg(long = "min-free-bytes", alias = "minimum-free-bytes", requires = "destination_state_dir")]
+        minimum_free_bytes: Option<u64>,
+    },
+    /// Restore a physical MongoDB archive into a new private data directory.
+    Restore {
+        #[arg(long)]
+        source: PathBuf,
+        #[arg(long)]
+        target_dir: PathBuf,
+        #[arg(long = "spool-dir", alias = "state-dir")]
+        state_dir: PathBuf,
+        #[arg(long = "dest-spool-dir", alias = "destination-state-dir")]
+        destination_state_dir: PathBuf,
+        #[arg(long)]
+        chunk_bytes: Option<u32>,
+        #[arg(long = "spool-max-bytes", alias = "relay-max-bytes")]
+        relay_max_bytes: Option<u64>,
+        #[arg(long = "dest-spool-max-bytes", alias = "destination-max-bytes")]
+        destination_max_bytes: Option<u64>,
+        #[arg(long = "min-free-bytes", alias = "minimum-free-bytes")]
         minimum_free_bytes: Option<u64>,
     },
 
@@ -395,6 +415,39 @@ async fn main() -> Result<()> {
                 }
             }
         },
+        Commands::Restore {
+            source,
+            target_dir,
+            state_dir,
+            destination_state_dir,
+            chunk_bytes,
+            relay_max_bytes,
+            destination_max_bytes,
+            minimum_free_bytes,
+        } => {
+            let defaults = resplix_backup_relay::Config::default();
+            let config = resplix_backup_relay::Config {
+                chunk_bytes: chunk_bytes.unwrap_or(defaults.chunk_bytes),
+                relay_bytes: relay_max_bytes.unwrap_or(defaults.relay_bytes),
+                destination_bytes: destination_max_bytes.unwrap_or(defaults.destination_bytes),
+                minimum_free_bytes: minimum_free_bytes.unwrap_or(defaults.minimum_free_bytes),
+            };
+            let identity = tokio::task::spawn_blocking(move || {
+                restore::restore_archive(
+                    &source,
+                    &target_dir,
+                    &state_dir,
+                    &destination_state_dir,
+                    config,
+                )
+            })
+            .await??;
+            info!(
+                bytes = identity.bytes,
+                blake3 = %hex::encode(identity.blake3),
+                "Verified MongoDB restore files; start mongod with the restored dbPath when ready"
+            );
+        }
         Commands::Resume { checkpoint_file } => {
             handle_resume_info(&checkpoint_file).await?;
         }
