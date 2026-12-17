@@ -1195,6 +1195,7 @@ dependencies = [
  "resplix-sentinel-io",
  "serde_json",
  "tar",
+ "tempfile",
  "tokio",
  "tracing",
  "tracing-subscriber",
